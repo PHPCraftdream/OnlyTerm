@@ -169,7 +169,7 @@ impl ConPtyMasterPty {
         helper: &Path,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!selected.is_empty(), "No processes selected");
-        let (job, child_state, session, input, output, lifetime) = {
+        let (job, root_pid, child_state, session, input, output, lifetime) = {
             let mut inner = self.inner.lock().unwrap();
             anyhow::ensure!(
                 !inner.closing && !inner.detaching,
@@ -209,6 +209,7 @@ impl ConPtyMasterPty {
             inner.detaching = true;
             (
                 job,
+                inner.root_pid,
                 child_state,
                 inner.detached.as_ref().map(Arc::clone),
                 input,
@@ -218,7 +219,8 @@ impl ConPtyMasterPty {
         };
         // Spawn/handshake must not hold the PTY or child-killer mutex.
         let result = (|| -> anyhow::Result<()> {
-            let processes = detach::selected_processes(job.as_raw_handle() as _, selected)?;
+            let processes =
+                detach::detachment_targets(job.as_raw_handle() as _, selected, root_pid)?;
             let created = session.is_none();
             let session = match session {
                 Some(session) => session,
