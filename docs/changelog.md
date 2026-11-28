@@ -12,10 +12,12 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
-### Unreleased
+### v0.0.46-alpha — 2026-11-28
 
 #### Fixed
 
+* A tab (and the window title) in the root of a drive showed
+  `file:///D:/` instead of `D:\`.
 * Detaching processes of a tab (F4) did not work for a command that a wrapper
   such as `wnice` runs in a job of its own: the command was refused
   ("Access is denied") and ended with the tab. Processes are now moved into the

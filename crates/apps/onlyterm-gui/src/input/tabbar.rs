@@ -146,10 +146,11 @@ fn spinner_phase(tab_id: usize) -> u64 {
 /// `file:///home/user/project` on Unix or `file:///C:/Users/foo/bar` on
 /// Windows) or, failing that, from a plain filesystem path string.
 ///
-/// Trailing slashes are ignored. If the path has no component to strip (for
-/// example the Unix root `/`, a bare Windows drive root `C:/`, or an empty
-/// string), the original `path` is returned unchanged so callers always get
-/// a non-empty, human-meaningful string instead of an empty title.
+/// Trailing slashes are ignored. A `file://` URL of a drive root
+/// (`file:///D:/`) gives `D:\`. If the path has no other component to strip
+/// (for example the Unix root `/`, or an empty string), the original `path`
+/// is returned unchanged so callers always get a non-empty, human-meaningful
+/// string instead of an empty title.
 pub(crate) fn basename_of_path(path: &str) -> String {
     // Prefer proper URL parsing so that percent-encoded characters and the
     // `file://` scheme/host are stripped correctly. `Url::to_file_path()`
@@ -158,6 +159,11 @@ pub(crate) fn basename_of_path(path: &str) -> String {
     // `path()` component directly rather than re-parsing the whole URL
     // string as if it were a raw filesystem path.
     if let Ok(url) = url::Url::parse(path) {
+        if url.scheme() == "file" {
+            if let Some(root) = drive_root(url.path()) {
+                return root;
+            }
+        }
         if let Ok(file_path) = url.to_file_path() {
             if let Some(name) = file_path.file_name().and_then(|n| n.to_str()) {
                 return name.to_string();
@@ -184,6 +190,18 @@ pub(crate) fn basename_of_path(path: &str) -> String {
         Some(name) => name.to_string(),
         None => path.to_string(),
     }
+}
+
+/// `D:\` for the path part of a `file:///D:/` URL; `None` for anything that
+/// is not exactly a drive root.
+fn drive_root(url_path: &str) -> Option<String> {
+    let rest = url_path.strip_prefix('/').unwrap_or(url_path);
+    let mut chars = rest.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    let tail = chars.as_str().strip_prefix(':')?;
+    tail.chars()
+        .all(|c| c == '/')
+        .then(|| format!("{letter}:\\"))
 }
 
 fn compute_tab_title(tab: &TabInformation, config: &ConfigHandle) -> TitleText {
@@ -949,9 +967,32 @@ mod tests {
 
     #[test]
     fn basename_of_windows_drive_root() {
-        // A bare drive root has no basename component; falls back to original.
-        let result = basename_of_path("file:///C:/");
-        assert_eq!(result, "file:///C:/");
+        assert_eq!(basename_of_path("file:///C:/"), "C:\\");
+        assert_eq!(basename_of_path("file:///D:/"), "D:\\");
+    }
+
+    #[test]
+    fn basename_of_windows_drive_root_without_trailing_slash() {
+        assert_eq!(basename_of_path("file:///D:"), "D:\\");
+    }
+
+    #[test]
+    fn basename_of_windows_drive_root_keeps_the_letter_case() {
+        assert_eq!(basename_of_path("file:///d:/"), "d:\\");
+    }
+
+    #[test]
+    fn basename_of_a_directory_on_a_drive_is_not_a_drive_root() {
+        assert_eq!(basename_of_path("file:///D:/dev"), "dev");
+        assert_eq!(basename_of_path("file:///D:/dev/"), "dev");
+    }
+
+    #[test]
+    fn automatic_title_of_a_drive_root_is_the_drive() {
+        assert_eq!(
+            automatic_title(Some("file:///D:/"), "shell-title", false),
+            "D:\\"
+        );
     }
 
     #[test]
