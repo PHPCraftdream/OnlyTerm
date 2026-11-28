@@ -172,3 +172,147 @@ fn process_names_includes_processes_moved_to_a_nested_protected_job() {
 
     assert_eq!(names.len(), 1, "{:?}", names);
 }
+
+fn new_job() -> OwnedHandle {
+    // SAFETY: Null attributes/name request a new non-inheritable empty job.
+    let raw = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
+    assert!(!raw.is_null());
+    // SAFETY: The newly created job is uniquely owned by the caller.
+    unsafe { OwnedHandle::from_raw_handle(raw as _) }
+}
+
+#[test]
+fn a_command_in_a_wrapper_job_joins_the_protected_job_when_it_goes_first() {
+    let root = create_kill_on_close_job().unwrap();
+    let wrapper = TestProcess::spawn(Some(root.as_raw_handle() as _));
+    let command = TestProcess::spawn(Some(root.as_raw_handle() as _));
+    // Like `wnice`: the wrapper runs its command in a job of its own and stays
+    // outside that job itself.
+    let wrapper_job = new_job();
+    assign_protected(
+        command.handle.as_raw_handle() as _,
+        wrapper_job.as_raw_handle() as _,
+    )
+    .unwrap();
+    let protected = new_job();
+
+    for process in [&command, &wrapper] {
+        assign_protected(
+            process.handle.as_raw_handle() as _,
+            protected.as_raw_handle() as _,
+        )
+        .unwrap();
+    }
+
+    for process in [&command, &wrapper] {
+        assert!(process_in_job(
+            process.handle.as_raw_handle() as _,
+            protected.as_raw_handle() as _
+        )
+        .unwrap());
+    }
+}
+
+#[test]
+fn the_wrapper_first_order_is_refused_for_a_command_in_a_wrapper_job() {
+    // The reason `detachment_targets` puts descendants first.
+    let root = create_kill_on_close_job().unwrap();
+    let wrapper = TestProcess::spawn(Some(root.as_raw_handle() as _));
+    let command = TestProcess::spawn(Some(root.as_raw_handle() as _));
+    let wrapper_job = new_job();
+    assign_protected(
+        command.handle.as_raw_handle() as _,
+        wrapper_job.as_raw_handle() as _,
+    )
+    .unwrap();
+    let protected = new_job();
+
+    assign_protected(
+        wrapper.handle.as_raw_handle() as _,
+        protected.as_raw_handle() as _,
+    )
+    .unwrap();
+
+    assert!(assign_protected(
+        command.handle.as_raw_handle() as _,
+        protected.as_raw_handle() as _,
+    )
+    .is_err());
+}
+
+fn row(pid: u32, created: u64, parent_pid: u32) -> PtyProcessInfo {
+    PtyProcessInfo {
+        identity: ProcessIdentity { pid, created },
+        parent_pid,
+        name: format!("p{pid}.exe"),
+        detached: false,
+    }
+}
+
+/// shell -> wnice -> claude -> node, and a second child of the shell, in the
+/// order the job lists them.
+fn wrapped_command_rows() -> Vec<PtyProcessInfo> {
+    vec![
+        row(10, 1, 1),
+        row(20, 2, 10),
+        row(30, 3, 20),
+        row(40, 4, 30),
+        row(50, 5, 10),
+    ]
+}
+
+#[test]
+fn descendants_go_before_their_ancestors_and_unrelated_rows_keep_their_order() {
+    let rows = wrapped_command_rows();
+    assert_eq!(descendants_first(&rows, &[1, 2, 3]), [3, 2, 1]);
+    assert_eq!(descendants_first(&rows, &[1, 2, 3, 4]), [3, 2, 1, 4]);
+    assert_eq!(descendants_first(&rows, &[4, 1]), [4, 1]);
+    assert_eq!(descendants_first(&rows, &[]), Vec::<usize>::new());
+}
+
+#[test]
+fn a_recycled_parent_pid_is_not_taken_for_an_ancestor() {
+    // PID 20 now belongs to a process younger than the row that names it.
+    let rows = vec![row(20, 9, 10), row(30, 3, 20)];
+    assert_eq!(descendants_first(&rows, &[0, 1]), [0, 1]);
+}
+
+#[test]
+fn selecting_a_command_also_picks_the_wrapper_but_not_the_pane_root() {
+    let rows = wrapped_command_rows();
+    let claude = rows[2].identity;
+    let mut picked = with_descendants(&rows, &[claude]).unwrap();
+    assert_eq!(picked, [2, 3]);
+
+    with_wrappers(&rows, &mut picked, Some(10));
+
+    assert_eq!(picked, [1, 2, 3]);
+}
+
+#[test]
+fn wrappers_are_not_added_without_a_known_pane_root() {
+    let rows = wrapped_command_rows();
+    let mut picked = vec![2, 3];
+    with_wrappers(&rows, &mut picked, None);
+    assert_eq!(picked, [2, 3]);
+}
+
+#[test]
+fn a_selected_wrapper_brings_its_whole_tree_and_nothing_else() {
+    let rows = wrapped_command_rows();
+    let wnice = rows[1].identity;
+    let mut picked = with_descendants(&rows, &[wnice]).unwrap();
+    with_wrappers(&rows, &mut picked, Some(10));
+    assert_eq!(picked, [1, 2, 3]);
+    assert_eq!(descendants_first(&rows, &picked), [3, 2, 1]);
+}
+
+#[test]
+fn a_selection_that_is_no_longer_in_the_job_is_rejected() {
+    let rows = wrapped_command_rows();
+    let stale = ProcessIdentity {
+        pid: 30,
+        created: 99,
+    };
+    assert!(with_descendants(&rows, &[stale]).is_err());
+}

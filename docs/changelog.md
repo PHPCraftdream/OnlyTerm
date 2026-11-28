@@ -12,6 +12,17 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
+### Unreleased
+
+#### Fixed
+
+* Detaching processes of a tab (F4) did not work for a command that a wrapper
+  such as `wnice` runs in a job of its own: the command was refused
+  ("Access is denied") and ended with the tab. Processes are now moved into the
+  protected job descendants first, and the wrappers between a detached process
+  and the shell of the tab are detached with it, because the wrapper's job
+  ends the command when the wrapper exits.
+
 ### v0.0.45-alpha — 2026-11-15
 
 #### Fixed

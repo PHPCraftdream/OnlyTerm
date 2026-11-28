@@ -265,11 +265,22 @@ pub(crate) fn process_names(job: HANDLE) -> anyhow::Result<Vec<String>> {
     Ok(names)
 }
 
-pub(crate) fn selected_processes(
-    job: HANDLE,
+fn parent_row<'a>(
+    by_pid: &HashMap<u32, &'a PtyProcessInfo>,
+    row: &PtyProcessInfo,
+) -> Option<&'a PtyProcessInfo> {
+    // A PID recycled after its owner exited must not be taken for the parent.
+    by_pid
+        .get(&row.parent_pid)
+        .copied()
+        .filter(|parent| parent.identity.created < row.identity.created)
+}
+
+/// Indices of `rows` that are selected or descend from a selected process.
+fn with_descendants(
+    rows: &[PtyProcessInfo],
     selected: &[ProcessIdentity],
-) -> anyhow::Result<Vec<(ProcessIdentity, OwnedHandle)>> {
-    let rows = processes(job, None)?;
+) -> anyhow::Result<Vec<usize>> {
     let by_pid: HashMap<_, _> = rows.iter().map(|row| (row.identity.pid, row)).collect();
     for identity in selected {
         ensure!(
@@ -281,23 +292,102 @@ pub(crate) fn selected_processes(
         );
     }
     let mut result = vec![];
-    for row in &rows {
+    for (index, row) in rows.iter().enumerate() {
         let mut current = Some(row);
-        let mut matched = false;
         for _ in 0..rows.len() {
             let Some(ancestor) = current else { break };
             if selected.contains(&ancestor.identity) {
-                matched = true;
+                result.push(index);
                 break;
             }
-            current = by_pid
-                .get(&ancestor.parent_pid)
-                .copied()
-                .filter(|parent| parent.identity.created < ancestor.identity.created);
+            current = parent_row(&by_pid, ancestor);
         }
-        if !matched {
-            continue;
+    }
+    Ok(result)
+}
+
+/// Adds the ancestors of the picked rows that sit between them and the pane's
+/// root process (the root itself is left out).
+///
+/// A tool such as `wnice` wraps its command in a job of its own that kills the
+/// command when the tool exits. Detaching only the command would leave that
+/// wrapper unprotected: the keeper ends it with the pane, and the command goes
+/// with it.
+fn with_wrappers(rows: &[PtyProcessInfo], picked: &mut Vec<usize>, root_pid: Option<u32>) {
+    let Some(root_pid) = root_pid else { return };
+    let by_pid: HashMap<_, _> = rows.iter().map(|row| (row.identity.pid, row)).collect();
+    let index_of: HashMap<u32, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (row.identity.pid, index))
+        .collect();
+    let mut present: std::collections::HashSet<usize> = picked.iter().copied().collect();
+    for start in picked.clone() {
+        let mut current = parent_row(&by_pid, &rows[start]);
+        while let Some(ancestor) = current {
+            if ancestor.identity.pid == root_pid {
+                break;
+            }
+            if let Some(&index) = index_of.get(&ancestor.identity.pid) {
+                if present.insert(index) {
+                    picked.push(index);
+                }
+            }
+            current = parent_row(&by_pid, ancestor);
         }
+    }
+    picked.sort_unstable();
+}
+
+/// Orders `picked` so that every process comes before its ancestors, and
+/// otherwise keeps the order of `rows`.
+///
+/// A process inherits the jobs of its parent and may add jobs of its own, so a
+/// descendant is never in fewer jobs than its ancestor. The first process put
+/// into a new job fixes where that job sits in the hierarchy, and Windows
+/// refuses a later process whose jobs are not all above that spot. Parent
+/// first therefore fails for a command that its wrapper runs in a nested job.
+fn descendants_first(rows: &[PtyProcessInfo], picked: &[usize]) -> Vec<usize> {
+    let position: HashMap<u32, usize> = picked
+        .iter()
+        .enumerate()
+        .map(|(slot, &index)| (rows[index].identity.pid, slot))
+        .collect();
+    let mut children: Vec<Vec<usize>> = vec![vec![]; picked.len()];
+    let mut roots = vec![];
+    for (slot, &index) in picked.iter().enumerate() {
+        let row = &rows[index];
+        let parent = position.get(&row.parent_pid).copied().filter(|&parent| {
+            parent != slot && rows[picked[parent]].identity.created < row.identity.created
+        });
+        match parent {
+            Some(parent) => children[parent].push(slot),
+            None => roots.push(slot),
+        }
+    }
+    let mut order = Vec::with_capacity(picked.len());
+    for root in roots {
+        let mut stack = vec![(root, 0usize)];
+        while let Some((node, next)) = stack.pop() {
+            if let Some(&child) = children[node].get(next) {
+                stack.push((node, next + 1));
+                stack.push((child, 0));
+            } else {
+                order.push(picked[node]);
+            }
+        }
+    }
+    order
+}
+
+fn open_rows(
+    job: HANDLE,
+    rows: &[PtyProcessInfo],
+    picked: &[usize],
+) -> anyhow::Result<Vec<(ProcessIdentity, OwnedHandle)>> {
+    let mut result = vec![];
+    for &index in picked {
+        let row = &rows[index];
         let process = open_process(
             row.identity.pid,
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE | SYNCHRONIZE,
@@ -313,6 +403,30 @@ pub(crate) fn selected_processes(
     }
     ensure!(!result.is_empty(), "No running processes selected");
     Ok(result)
+}
+
+pub(crate) fn selected_processes(
+    job: HANDLE,
+    selected: &[ProcessIdentity],
+) -> anyhow::Result<Vec<(ProcessIdentity, OwnedHandle)>> {
+    let rows = processes(job, None)?;
+    let picked = with_descendants(&rows, selected)?;
+    open_rows(job, &rows, &picked)
+}
+
+/// The processes to move into the protected job when detaching `selected`:
+/// the selection with its descendants and the wrappers above it (see
+/// `with_wrappers`), descendants first (see `descendants_first`).
+pub(crate) fn detachment_targets(
+    job: HANDLE,
+    selected: &[ProcessIdentity],
+    root_pid: Option<u32>,
+) -> anyhow::Result<Vec<(ProcessIdentity, OwnedHandle)>> {
+    let rows = processes(job, None)?;
+    let mut picked = with_descendants(&rows, selected)?;
+    with_wrappers(&rows, &mut picked, root_pid);
+    let order = descendants_first(&rows, &picked);
+    open_rows(job, &rows, &order)
 }
 
 /// Ends the selected processes together with their descendants inside `job`.
