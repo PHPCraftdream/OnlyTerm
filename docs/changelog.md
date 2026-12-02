@@ -12,7 +12,7 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
-### Unreleased
+### v0.0.48-alpha — 2026-12-02
 
 #### Fixed
 
@@ -33,6 +33,202 @@ Releases are named using the date, time and git commit hash.
   pane opened; 0 now means no limit.
 * Cache entries left unused for a very long time could skip their frequency
   decay, and a long enough session could overflow the cache tick counter.
+* `onlyterm record` could lose the last lines of a command: it stopped when the
+  exit status of the child arrived, before the end of the child's output. It now
+  waits for the end of the output (at most 3 seconds after the exit) and
+  ignores input typed after the child has exited.
+* `onlyterm record` dropped valid text that followed an invalid byte in the
+  same chunk of output, and it ignored a failure to read or to put back the
+  mode of the console (it could "restore" a mode that it never read).
+* `onlyterm play` parsed every output event even without `--explain`, keeping
+  the result in memory; it now parses only for `--explain` and `--explain-only`.
+* `onlyterm play` panicked on a negative, not-a-number or huge time offset in
+  the recording; it now reports an error with the line number.
+* End and Ctrl+E in the line editor panicked on a line that ends with a
+  multibyte character, and Ctrl+W removed more than the last word when that
+  word was one character long (`foo x`).
+* `strip-ansi-escapes` and `onlyterm cli get-text` panicked when their output
+  was closed early (for example `| head -1`); that is now a normal end.
+* The debug log no longer records what was typed, pasted, dropped or copied
+  (every key press and the clipboard contents were logged at debug level), and a
+  failure to start a proxy command no longer prints the environment variables
+  that were given to it. The same holds for tmux control mode: what a pane
+  printed, what a command answered and the keys that were sent are logged by
+  kind and size only.
+* A split whose new or existing pane refused to resize left the tab without its
+  pane layout; the tab is now left as it was, with the old pane size restored.
+* Cancelling one request to a mux server (for example a search) closed the
+  whole connection to that server; the late reply is now dropped and the
+  connection goes on.
+* The elevated (UAC) tab trusted the loopback connection to the GUI on a token
+  that other processes of the same user can read from the elevated process's
+  command line. The GUI now accepts the connection only from the elevated
+  process it started, and the elevated process connects only to a port served by
+  the GUI that started it, as the system reports the owner of the other end of
+  the connection; the token is not sent to anyone else. The whole handshake now
+  has one time limit (a peer that sent a byte now and then could hold it past
+  the deadline), and the token is compared without stopping at the first
+  difference.
+* The Kitty graphics protocol file transmissions (`t=f`, `t=t`) read any path a
+  program printed. Network paths (`\host\share`, which make this machine log on
+  to another one) and device paths are refused before opening, only regular
+  files are read, the size is checked before memory is reserved for it, and a
+  temporary file is deleted only if it is a protocol file inside a temporary
+  directory (by its real location, not a string prefix).
+* Clicking a link printed by a program could run a local program (the address
+  was handed to the shell unchecked). Web, mail and ftp links, and `file:` links
+  to documents and folders on this machine, are opened; other schemes, bare
+  paths, network files and program files are not, and the log says why.
+* Pixel access in the window crate's bitmaps (`BitmapImage`, `Image`) no longer
+  trusts the caller or the data: the trait hands out slices instead of raw
+  pointers, every accessor checks the length against the image's width and
+  height, coordinates outside the image panic instead of reading or writing
+  past it, and drawing or clearing clips a rectangle with negative or huge
+  coordinates against the image without overflow. `Image::new` rejects sizes
+  that overflow, and `Image::from_raw` checks the buffer length (`try_from_raw`
+  returns the error).
+* A decoded image from a mux server whose pixel data does not match its width
+  and height (or an animation whose frames differ in size) is rejected with an
+  error before it is drawn, instead of being read as if the sizes agreed.
+* The LFU cache (glyph, shape and image caches) stored no hash for its entries
+  and asked the key's `Hash` again when evicting or growing the table. A key
+  whose hash had changed picked another bucket than the one the entry was linked
+  in, and a `Hash` that panicked left the three indices out of step. The hash is
+  now stored at insertion and no user code runs between changes to the indices;
+  the value of a replaced entry is dropped only after the cache is consistent.
+* `FileDescriptor::new` and `OwnedHandle::new` accepted any type with
+  `IntoRawHandle`, which does not promise that the handle is not borrowed, so
+  safe code could hand over a handle it did not own and have it closed under
+  the real owner. They now take only types that convert into the standard
+  library's `OwnedHandle` (`File`, the pipes of a child process, ...). A bare
+  `HANDLE` still goes through the unsafe `FromRawHandle::from_raw_handle`.
+* A worker thread that ended between the poll and the registration of a waker
+  left its waiter without a wake-up, a worker that panicked woke nobody, and a
+  promise dropped without a result left its future waiting for ever. The result
+  and the waker share one lock, a panic becomes an error, and a dropped promise
+  fails its future (`BrokenPromise`). A promise hands out its future once.
+* Leaving tmux control mode and reloading the configuration could deadlock (the
+  first detached the domain while the pane's terminal was locked by the pty
+  reader, the second held the windows while it locked the terminals). A split
+  that tmux refused made its caller wait for ever and gave the next split the
+  wrong pane; it now fails its own caller, the end of the session fails all of
+  them, and the locks of the session are taken in one order.
+* Closing one pane of a tmux session left its entry, writer and waiter, and
+  closing a window left those of its panes. Output that arrived before the pane
+  was attached replaced the earlier block; it is kept in order, up to 1 MiB.
+  Every change of session added another, never removed, subscription to the mux
+  notifications; there is one per domain now.
+* Moving a pane next to itself took it out of its tab before the target was
+  looked up, and a failed move lost the pane. Nothing changes until the move
+  can be done. Adjusting a pane's size towards `Next` or `Prev` hit
+  `unreachable!()` after the tab tree was taken apart.
+* A child that stops reading its input made the input queue of its pane grow
+  with every key and paste; the queue is bounded by bytes, and a full queue is
+  an error for the writer. A write to a remote pane no longer makes every window
+  wait for the server's answer: it is queued and sent in order by a task of the
+  pane, within a bound.
+* The replies and notifications queued for a mux client had no limit; they are
+  bounded, and a client that does not keep up has its connection closed.
+* The screen updates of a remote pane are applied in the order they arrived: an
+  update that had to fetch images first was overtaken by the next one, and the
+  older one then put its title, lines, size and sequence number back.
+* The mux server took no more clients after one failed `accept` (for example for
+  lack of descriptors) and kept per-pane state for any pane id that a request
+  named; it now waits such a failure out, keeps at most 256 sessions, and keeps
+  state only for panes that exist, dropping it when the pane is removed.
+* A request to spawn or split held the identity of its client in the mux while
+  it waited, so interleaved requests could run as another client, and an
+  identity could be left behind for good.
+* Kitty graphics: chunks of a transmission, inflated data, frames of an
+  animation and the cells of a placement are limited before memory is reserved
+  for them, each image is counted at the size it was put on, and a failed
+  transmission publishes nothing. The delete selectors that were only logged are
+  carried out. The gap of an animation frame was read and written as `Z` instead
+  of `z` (always 40 ms), a delete by cell and layer lost the layer, and shared
+  memory was read whatever size it declared.
+* SIXEL: a repeat without a count repeated 4294967295 times, a huge count
+  wrapped, and a raster declaration reserved room for every pixel of the size it
+  declared (up to 100 million commands) even for an empty body.
+* The `speed` of an animated background was applied to the file as bytes and
+  lost; it now applies to the length of each frame.
+* A tag name with shell syntax in it would have run in the release job (it was
+  put into the script of a job that can write to the releases); it is passed
+  through the environment and checked.
+* The discovery mutex was not released when it was abandoned or when its
+  callback panicked, and a blob lease or reader of an old store told the new
+  one, which could remove a file that a live lease still used.
+* A zero `animation_fps`, a negative duration and an empty `default_prog`
+  panicked later; they are refused or handled when the configuration is read.
+  Arrays and objects as keys of a map could not be found by an equal key (their
+  order was by address); the order is by content now, as for `Value`.
+* A frame of the mux protocol that declared a length above 4 GiB was cut to a
+  small one where `usize` is 32 bits wide; the length is checked in 64 bits.
+* Colors are equal when their numbers are, and equal colors hash alike (`0.0`
+  and `-0.0` did not, and `NaN` was not equal to itself).
+* `CSI Pa $ p` (the request for the state of an ANSI mode) was written as the
+  request for a DEC private mode, the request for terminal parameters was
+  written as its reply, and a horizontal wheel press as a release. Requests for
+  the state of reverse video, the alternate screens, mode 1048, smooth scroll,
+  auto repeat and the ANSI show-cursor mode were answered as unknown.
+* The number of an input and the time its answer took were taken from the wall
+  clock: two inputs of one millisecond got one number, and setting the clock
+  broke the round trip. The number is a counter now and the time is measured on
+  a monotonic clock where the input is sent.
+* A repaint timer lost its deadline when it was looked at, so the next frame
+  started a duplicate, and any timer that fired cleared the slot of the one
+  after it.
+* The `use_serde`, `use_image` and `tmux_cc` features of `onlyterm-cell` and
+  `onlyterm-escape-parser` did not build on their own; `std` of
+  `onlyterm-color-types` and `onlyterm-cell` no longer pulls in serde.
+* Deriving `FromDynamic` for a variant with named fields ignored unknown fields
+  even when asked to refuse them, and `ToDynamic` ignored `rename` and `skip`
+  there; `ToDynamic` asked every generic parameter to be able to place fields; a
+  consumer that renamed the dependency could not use the derives
+  (`#[dynamic(crate = "path")]`); and a warning was dropped without `std`.
+* The Show button of a download notification got an unescaped file address, a
+  release candidate `rc.10` was older than `rc.2`, copying to both the clipboard
+  and the primary selection wrote the one Windows clipboard twice, and the
+  character search built the text of every candidate before it dropped the ones
+  that do not match.
+* The name of a monitor was asked for by the target's adapter and id instead of
+  the source's, and the display configuration functions' own error codes were
+  replaced by the last error of the thread.
+* The table of blob references kept an entry for content that was gone, and the
+  built-in color scheme cache kept every name that was asked for, even those that
+  are no scheme, and built a palette twice for two callers at once.
+* A `half_life` of 0 in the history of the command palette or character selector
+  made the history panic when it was sorted, and two windows that added a choice
+  at the same moment lost one (or the whole file, if one was cut off): the list
+  is written under a lock by replacing the file.
+* The directory of a pane on a UNC share lost its server (in `onlyterm setcwd`
+  and in the directory that a new tab inherits), the run file of a folder whose
+  name is not Unicode shared a file with another such folder, and a config file
+  that another process had just made could be overwritten.
+* Restoring the console when a terminal ended panicked at the first failure and
+  skipped the steps after it; every step is tried and the first failure is
+  reported by `WindowsTerminal::restore`.
+* The blob folder stayed behind after `onlyterm serial` and `onlyterm connect`,
+  and after the single-pane server's parent died.
+* A process that was waited for as a future got a waiter on a handle that had
+  been closed already (each poll started another thread); a descriptor was taken
+  for a socket without a check; and the single-pane server wrapped its inherited
+  stdin as a socket whatever it was.
+* A config subscriber that read the configuration waited for the lock of the
+  reload that called it, a slow old load could replace a newer one, and a program
+  that rewrote the config file all the time kept the reload from ever happening.
+* A mouse click queue that waited for a slow server grew without end; it is
+  bounded and keeps every button as the events say. A tab that does not read
+  input (the window of an error) kept every key given to it, and the search
+  patterns of closed tabs were kept for ever.
+* A build kept an old `conpty.dll` or `OpenConsole.exe` of an earlier build; the
+  pair is copied again when it changed. Artifacts count commits from the whole
+  history (a shallow checkout said 1), `.pest` grammars start the CI, and
+  `cargo-nextest` is pinned to the version that CI used.
+
+#### Changed
+
+* The update check no longer sends the version of OnlyTerm in its `User-Agent`,
+  and `PRIVACY.md` says what the request holds.
 
 ### v0.0.47-alpha — 2026-12-02
 
