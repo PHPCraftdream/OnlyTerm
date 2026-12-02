@@ -4,6 +4,21 @@ use crate::{Sixel, SixelData};
 const MAX_PARAMS: usize = 5;
 const MAX_SIXEL_SIZE: usize = 100_000_000;
 
+/// The count of a repeat introducer: a missing count (or 0) repeats once, and
+/// one beyond what fits is as large as can be held.
+fn repeat_count(param: i64) -> u32 {
+    if param <= 0 {
+        1
+    } else {
+        u32::try_from(param).unwrap_or(u32::MAX)
+    }
+}
+
+/// A parameter that is not there, or is negative, counts as 0.
+fn count_or_zero(param: i64) -> u32 {
+    u32::try_from(param.max(0)).unwrap_or(u32::MAX)
+}
+
 pub struct SixelBuilder {
     pub sixel: Sixel,
     params: [i64; MAX_PARAMS],
@@ -51,7 +66,7 @@ impl SixelBuilder {
             }
             0x3f..=0x7e if self.current_command == b'!' => {
                 self.sixel.data.push(SixelData::Repeat {
-                    repeat_count: self.params[0] as u32,
+                    repeat_count: repeat_count(self.params[0]),
                     data: data - 0x3f,
                 });
                 self.finish_command();
@@ -123,7 +138,7 @@ impl SixelBuilder {
             }
             b'#' => {
                 // Use a color
-                let color_number = self.params[0] as u16;
+                let color_number = u16::try_from(self.params[0].max(0)).unwrap_or(u16::MAX);
 
                 self.sixel
                     .data
@@ -148,15 +163,14 @@ impl SixelBuilder {
                 self.sixel.pad = pad;
 
                 if self.param_no >= 3 {
-                    self.sixel.pixel_width.replace(pixel_width as u32);
-                    self.sixel.pixel_height.replace(pixel_height as u32);
+                    let pixel_width = count_or_zero(pixel_width);
+                    let pixel_height = count_or_zero(pixel_height);
+                    self.sixel.pixel_width.replace(pixel_width);
+                    self.sixel.pixel_height.replace(pixel_height);
 
                     let (size, overflow) =
                         (pixel_width as usize).overflowing_mul(pixel_height as usize);
 
-                    // Ideally we'd just use `try_reserve` here, but that is
-                    // nightly Rust only at the time of writing this comment:
-                    // <https://github.com/rust-lang/rust/issues/48043>
                     if size > MAX_SIXEL_SIZE || overflow {
                         log::error!(
                             "Ignoring sixel data {}x{} because {} bytes \
@@ -171,7 +185,9 @@ impl SixelBuilder {
                         self.sixel.data.clear();
                         return;
                     }
-                    self.sixel.data.reserve(size);
+                    // Nothing is reserved for the size: it counts pixels, and
+                    // what is held here are commands, of which the data may
+                    // have none at all.
                 }
             }
             _ => {}
@@ -336,6 +352,82 @@ mod test {
                 Action::Esc(Esc::Code(EscCode::StringTerminator)),
             ],
             actions
+        );
+    }
+
+    fn sixel_of(bytes: &[u8]) -> Sixel {
+        let mut p = Parser::new();
+        match p.parse_as_vec(bytes).into_iter().next() {
+            Some(Action::Sixel(sixel)) => *sixel,
+            other => panic!("expected a sixel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_repeat_without_a_count_repeats_once() {
+        // Without the count the parameter is still its "missing" marker, -1,
+        // which used to become a repeat of 4294967295.
+        assert_eq!(
+            sixel_of(b"\x1bPq!~\x1b\\").data,
+            vec![SixelData::Repeat {
+                repeat_count: 1,
+                data: b'~' - 0x3f
+            }]
+        );
+        assert_eq!(
+            sixel_of(b"\x1bPq!0~\x1b\\").data,
+            vec![SixelData::Repeat {
+                repeat_count: 1,
+                data: b'~' - 0x3f
+            }]
+        );
+    }
+
+    #[test]
+    fn a_repeat_count_is_not_wrapped_to_fit() {
+        // 4294967297 is 2^32 + 1: it used to wrap to a repeat of 1.
+        assert_eq!(
+            sixel_of(b"\x1bPq!4294967297~\x1b\\").data,
+            vec![SixelData::Repeat {
+                repeat_count: u32::MAX,
+                data: b'~' - 0x3f
+            }]
+        );
+        assert_eq!(
+            sixel_of(b"\x1bPq!14@\x1b\\").data,
+            vec![SixelData::Repeat {
+                repeat_count: 14,
+                data: b'@' - 0x3f
+            }]
+        );
+    }
+
+    #[test]
+    fn a_raster_size_reserves_nothing_for_the_commands() {
+        // 10000x10000 pixels, and no data at all: the commands that are held
+        // are not as many as the pixels.
+        let sixel = sixel_of(b"\x1bPq\"1;1;10000;10000\x1b\\");
+        assert_eq!(sixel.pixel_width, Some(10000));
+        assert_eq!(sixel.pixel_height, Some(10000));
+        assert!(sixel.data.capacity() < 1000, "{}", sixel.data.capacity());
+    }
+
+    #[test]
+    fn a_raster_size_with_a_missing_part_counts_it_as_zero() {
+        // The height is missing: it used to be -1, and become 4294967295.
+        let sixel = sixel_of(b"\x1bPq\"1;1;100;\x1b\\");
+        assert_eq!(sixel.pixel_width, Some(100));
+        assert_eq!(sixel.pixel_height, Some(0));
+    }
+
+    #[test]
+    fn selecting_a_color_without_a_number_selects_color_zero() {
+        assert_eq!(
+            sixel_of(b"\x1bPq#~\x1b\\").data,
+            vec![
+                SixelData::SelectColorMapEntry(0),
+                SixelData::Data(b'~' - 0x3f)
+            ]
         );
     }
 }

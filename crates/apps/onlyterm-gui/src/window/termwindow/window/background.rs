@@ -207,9 +207,15 @@ impl CachedImage {
         let data = std::fs::read(path)
             .with_context(|| format!("Failed to load window_background_image {}", path))?;
         log::trace!("loaded {}", path);
-        let mut data = ImageDataType::EncodedFile(data);
-        data.adjust_speed(speed);
-        let image = Arc::new(ImageData::with_data(data));
+        let image = Arc::new(ImageData::with_data(ImageDataType::EncodedFile(data)));
+        // The frames of the file are not there yet: the speed goes with the
+        // image, and is applied to each frame as it is scheduled.
+        if !image.set_speed(speed) {
+            log::warn!(
+                "window_background_image speed {speed} is not a positive number; \
+                 playing {path} at its own speed"
+            );
+        }
 
         cache.insert(
             path.to_string(),

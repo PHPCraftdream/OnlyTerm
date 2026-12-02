@@ -228,10 +228,26 @@ impl KittyImageData {
     }
 }
 
-/// The most one transmission may read from a file: the terminal's image budget
-/// is of that size, and a file that big could not be kept anyway.
+/// The most one transmission may read from a file or from shared memory: the
+/// terminal's image budget is of that size, and more could not be kept anyway.
 #[cfg(feature = "kitty-shm")]
 const MAX_FILE_TRANSMISSION: u64 = 256 * 1024 * 1024;
+
+/// Refuses a read of more than a transmission may carry. This is asked before
+/// anything is allocated for the data.
+#[cfg(feature = "kitty-shm")]
+fn check_transmission_len(len: u64) -> std::io::Result<()> {
+    if len > MAX_FILE_TRANSMISSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{len} bytes are more than the {MAX_FILE_TRANSMISSION} \
+                 that one transmission may carry"
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// The path that a program in the terminal (or on the far end of an ssh
 /// connection) asked to have read. It has to be a plain local path: a network
@@ -363,12 +379,16 @@ fn read_shared_memory_data(
         f.seek(std::io::SeekFrom::Start(offset.into()))?;
     }
     let data = if let Some(len) = data_size {
+        check_transmission_len(len.into())?;
         let mut res = vec![0u8; len as usize];
         f.read_exact(&mut res)?;
         res
     } else {
         let mut res = vec![];
-        f.read_to_end(&mut res)?;
+        f.by_ref()
+            .take(MAX_FILE_TRANSMISSION + 1)
+            .read_to_end(&mut res)?;
+        check_transmission_len(res.len() as u64)?;
         res
     };
 
@@ -506,6 +526,9 @@ mod win {
         if let Some(val) = data_size {
             size = size.min(val as usize);
         }
+        // The whole object may be far larger than what is asked for; what is
+        // copied is checked before the copy is made.
+        super::check_transmission_len(size as u64)?;
         // SAFETY: `offset < size` was checked above and `size` was clamped to
         // the region reported by `VirtualQuery`, so `[buf+offset, buf+offset+size)`
         // lies entirely within the mapped view; `shm` is still alive (dropped
@@ -698,6 +721,24 @@ mod kitty_file_tests {
             b"234"
         );
         assert_eq!(read_from_file(&path, Some(20), None, 100).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_transmission_is_limited_before_anything_is_allocated() {
+        assert!(check_transmission_len(0).is_ok());
+        assert!(check_transmission_len(MAX_FILE_TRANSMISSION).is_ok());
+        let err = check_transmission_len(MAX_FILE_TRANSMISSION + 1).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // A size that a u32 can carry is as large as 4 GiB.
+        assert!(check_transmission_len(u64::from(u32::MAX)).is_err());
+    }
+
+    #[test]
+    fn a_shared_memory_object_that_is_not_there_is_an_error_not_a_huge_allocation() {
+        // The size asked for is far beyond the limit and nothing is there.
+        let err = read_shared_memory_data("onlyterm-test-no-such-object", None, Some(u32::MAX))
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
     }
 
     #[test]

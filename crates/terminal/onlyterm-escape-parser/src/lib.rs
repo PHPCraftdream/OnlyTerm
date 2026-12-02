@@ -344,12 +344,12 @@ impl Sixel {
         for d in &self.data {
             match d {
                 SixelData::Data(_) => {
-                    max_y = max_y.max(rows * 6);
+                    max_y = max_y.max(rows.saturating_mul(6));
                     x = x.saturating_add(1);
                     max_x = max_x.max(x);
                 }
                 SixelData::Repeat { repeat_count, .. } => {
-                    max_y = max_y.max(rows * 6);
+                    max_y = max_y.max(rows.saturating_mul(6));
                     x = x.saturating_add(*repeat_count);
                     max_x = max_x.max(x);
                 }

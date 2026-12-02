@@ -55,3 +55,72 @@ fn kitty_payload() {
         }
     );
 }
+
+/// The gap of an animation frame is the `z` key of the protocol
+/// (<https://sw.kovidgoyal.net/kitty/graphics-protocol/#animation-frame-gap>),
+/// which these vectors spell out by hand: that the writer and the reader agree
+/// with each other would not show it.
+#[test]
+fn the_gap_of_an_animation_frame_is_the_z_key() {
+    let frame_of = |apc: &str| match KittyImage::parse_apc(apc.as_bytes()).unwrap() {
+        KittyImage::TransmitFrame { frame, .. } => frame,
+        other => panic!("expected a frame, got {other:?}"),
+    };
+
+    assert_eq!(
+        frame_of("Ga=f,i=7,r=1,s=2,v=2,z=100;AAAA=").duration_ms,
+        Some(100)
+    );
+    assert_eq!(frame_of("Ga=f,i=7,r=1,s=2,v=2,z=0;AAAA=").duration_ms, None);
+    assert_eq!(frame_of("Ga=f,i=7,r=1,s=2,v=2;AAAA=").duration_ms, None);
+    // An upper-case Z is no key of a frame.
+    assert_eq!(
+        frame_of("Ga=f,i=7,r=1,s=2,v=2,Z=100;AAAA=").duration_ms,
+        None
+    );
+
+    let written = format!(
+        "{}",
+        KittyImage::parse_apc(b"Ga=f,i=7,r=1,s=2,v=2,z=100;AAAA=").unwrap()
+    );
+    assert!(written.contains("z=100"), "{written:?}");
+    assert!(!written.contains("Z="), "{written:?}");
+}
+
+#[test]
+fn every_delete_selector_survives_being_written_and_read() {
+    let selectors = [
+        "a", "A", "i", "I", "n", "N", "c", "C", "f", "F", "p", "P", "q", "Q", "x", "X", "y", "Y",
+        "z", "Z",
+    ];
+    for d in selectors {
+        let apc = format!("Ga=d,d={d},i=1,I=2,x=3,y=4,z=5");
+        let parsed = KittyImage::parse_apc(apc.as_bytes()).unwrap_or_else(|| panic!("{apc}"));
+        let written = format!("{parsed}");
+        let body = written
+            .trim_start_matches("\x1b_")
+            .trim_end_matches("\x1b\\");
+        let reparsed = KittyImage::parse_apc(body.as_bytes())
+            .unwrap_or_else(|| panic!("{body:?} written for {apc}"));
+        assert_eq!(parsed, reparsed, "selector {d}: {body:?}");
+    }
+}
+
+#[test]
+fn deleting_at_a_cell_and_a_layer_is_written_as_q() {
+    let parsed = KittyImage::parse_apc(b"Ga=d,d=Q,x=3,y=4,z=-1").unwrap();
+    assert_eq!(
+        parsed,
+        KittyImage::Delete {
+            what: KittyImageDelete::DeleteAtZ {
+                x: 3,
+                y: 4,
+                z: -1,
+                delete: true
+            },
+            verbosity: KittyImageVerbosity::Verbose
+        }
+    );
+    let written = format!("{parsed}");
+    assert!(written.contains("d=Q"), "{written:?}");
+}

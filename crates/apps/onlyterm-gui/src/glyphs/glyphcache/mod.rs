@@ -195,6 +195,7 @@ pub struct GlyphCache {
 }
 
 mod decoded_refill;
+mod frame_speed;
 mod glyph_cache_impl;
 mod image_decode;
 mod raster_cache;

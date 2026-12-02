@@ -16,43 +16,98 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug, Default)]
+/// The memory the images may hold, the decoded size of all of them.
+const IMAGE_MEMORY_BUDGET: usize = 320 * 1024 * 1024; // FIXME: make this configurable
+
+/// The most that the chunks of one transmission may hold while they wait for
+/// the last one, and how many chunks there may be.
+const MAX_ACCUMULATED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ACCUMULATED_CHUNKS: usize = 262_144;
+
+#[derive(Debug)]
 pub struct KittyImageState {
     accumulator: Vec<KittyImage>,
+    /// The bytes of data in `accumulator`.
+    accumulated_bytes: usize,
     max_image_id: u32,
     number_to_id: HashMap<u32, u32>,
     id_to_data: HashMap<u32, Arc<ImageData>>,
+    /// What each image of `id_to_data` is counted as in `used_memory`: what
+    /// is taken off when it goes is what was put on, whatever it has become.
+    sizes: HashMap<u32, usize>,
     placements: HashMap<(u32, Option<u32>), PlacementInfo>,
     used_memory: usize,
+    /// The limits above, per terminal so that a test can lower them.
+    budget: usize,
+    max_accumulated_bytes: usize,
+    max_accumulated_chunks: usize,
+}
+
+impl Default for KittyImageState {
+    fn default() -> Self {
+        Self {
+            accumulator: vec![],
+            accumulated_bytes: 0,
+            max_image_id: 0,
+            number_to_id: HashMap::new(),
+            id_to_data: HashMap::new(),
+            sizes: HashMap::new(),
+            placements: HashMap::new(),
+            used_memory: 0,
+            budget: IMAGE_MEMORY_BUDGET,
+            max_accumulated_bytes: MAX_ACCUMULATED_BYTES,
+            max_accumulated_chunks: MAX_ACCUMULATED_CHUNKS,
+        }
+    }
 }
 
 impl KittyImageState {
     fn remove_data_for_id(&mut self, image_id: u32) {
-        if let Some(data) = self.id_to_data.remove(&image_id) {
-            self.used_memory = self.used_memory.saturating_sub(data.len());
+        if self.id_to_data.remove(&image_id).is_some() {
+            let size = self.sizes.remove(&image_id).unwrap_or(0);
+            self.used_memory = self.used_memory.saturating_sub(size);
         }
     }
 
     fn record_id_to_data(&mut self, image_id: u32, data: Arc<ImageData>) {
-        if image_id != 0 {
-            self.remove_data_for_id(image_id);
-        }
+        // What an id held is replaced, and its size goes with it: that holds
+        // for the id 0 of an image that has none as well.
+        self.remove_data_for_id(image_id);
         self.prune_unreferenced();
-        self.used_memory += data.len();
+        let size = data.len();
+        self.used_memory += size;
+        self.sizes.insert(image_id, size);
         self.id_to_data.insert(image_id, data);
     }
 
+    /// Whether `extra` more bytes of images fit in the budget.
+    fn has_room_for(&self, extra: usize) -> bool {
+        self.used_memory.saturating_add(extra) <= self.budget
+    }
+
+    /// An image that is held has grown by `extra` bytes.
+    fn grew_by(&mut self, image_id: u32, extra: usize) {
+        *self.sizes.entry(image_id).or_insert(0) += extra;
+        self.used_memory += extra;
+    }
+
+    fn clear_accumulation(&mut self) {
+        self.accumulator.clear();
+        self.accumulated_bytes = 0;
+    }
+
     fn prune_unreferenced(&mut self) {
-        let budget = 320 * 1024 * 1024; // FIXME: make this configurable
+        let budget = self.budget;
         if self.used_memory > budget {
             let referenced: HashSet<u32> = self.placements.keys().map(|(k, _)| *k).collect();
             let target = self.used_memory - budget;
             let mut freed = 0;
+            let sizes = &mut self.sizes;
             self.id_to_data.retain(|id, data| {
                 if referenced.contains(id) || freed > target {
                     true
                 } else {
-                    freed += data.len();
+                    freed += sizes.remove(id).unwrap_or_else(|| data.len());
                     false
                 }
             });
@@ -207,7 +262,7 @@ impl TerminalState {
                     verbosity,
                 };
                 if more_data_follows {
-                    self.kitty_img.accumulator.push(img);
+                    self.kitty_accumulate(img)?;
                 } else {
                     self.kitty_img_inner(img)?;
                 }
@@ -224,7 +279,7 @@ impl TerminalState {
                     verbosity,
                 };
                 if more_data_follows {
-                    self.kitty_img.accumulator.push(img);
+                    self.kitty_accumulate(img)?;
                 } else {
                     self.kitty_img_inner(img)?;
                 }
@@ -237,37 +292,9 @@ impl TerminalState {
             } => {
                 self.kitty_img_place(image_id, image_number, placement, verbosity)?;
             }
-            KittyImage::Delete {
-                what:
-                    KittyImageDelete::ByImageId {
-                        image_id,
-                        placement_id,
-                        delete,
-                    },
-                verbosity,
-            } => {
-                log::trace!(
-                    "remove a placement: image_id {} placement_id {:?} delete {} verb {:?}",
-                    image_id,
-                    placement_id,
-                    delete,
-                    verbosity
-                );
-
-                self.kitty_remove_placement(image_id, placement_id);
-
-                if delete {
-                    self.kitty_img.remove_data_for_id(image_id);
-                }
-            }
-            KittyImage::Delete {
-                what: KittyImageDelete::All { delete },
-                verbosity: _,
-            } => {
-                self.kitty_remove_all_placements(delete);
-            }
             KittyImage::Delete { what, verbosity } => {
-                log::warn!("unhandled KittyImage::Delete {:?} {:?}", what, verbosity);
+                log::trace!("delete {:?} verb {:?}", what, verbosity);
+                self.kitty_delete(what);
             }
             KittyImage::TransmitFrame {
                 transmit,
@@ -286,6 +313,147 @@ impl TerminalState {
         };
 
         Ok(())
+    }
+
+    /// Takes off the placements that `matches`; with `delete` the data of an
+    /// image that is left with no placement goes as well.
+    fn kitty_delete_placements_where(
+        &mut self,
+        delete: bool,
+        matches: impl Fn(&PlacementInfo) -> bool,
+    ) {
+        let found: Vec<(u32, Option<u32>)> = self
+            .kitty_img
+            .placements
+            .iter()
+            .filter(|(_, info)| matches(info))
+            .map(|(key, _)| *key)
+            .collect();
+        let mut images = HashSet::new();
+        for (image_id, placement_id) in found {
+            if let Some(info) = self.kitty_img.placements.remove(&(image_id, placement_id)) {
+                self.kitty_remove_placement_from_model(image_id, placement_id, info);
+                images.insert(image_id);
+            }
+        }
+        if delete {
+            for image_id in images {
+                let in_use = self
+                    .kitty_img
+                    .placements
+                    .keys()
+                    .any(|(id, _)| *id == image_id);
+                if !in_use {
+                    self.kitty_img.remove_data_for_id(image_id);
+                }
+            }
+        }
+    }
+
+    /// The stable row of a 1-based row of the screen.
+    fn kitty_screen_row(&self, row: u32) -> StableRowIndex {
+        let visible = i64::from(row.saturating_sub(1)).min(self.screen().physical_rows as i64 - 1);
+        self.screen().visible_row_to_stable_row(visible)
+    }
+
+    fn kitty_delete(&mut self, what: KittyImageDelete) {
+        match what {
+            KittyImageDelete::All { delete } => self.kitty_remove_all_placements(delete),
+            KittyImageDelete::ByImageId {
+                image_id,
+                placement_id,
+                delete,
+            } => {
+                self.kitty_remove_placement(image_id, placement_id);
+                if delete {
+                    self.kitty_img.remove_data_for_id(image_id);
+                }
+            }
+            KittyImageDelete::ByImageNumber {
+                image_number,
+                placement_id,
+                delete,
+            } => match self.kitty_img.number_to_id.get(&image_number).copied() {
+                Some(image_id) => {
+                    self.kitty_remove_placement(image_id, placement_id);
+                    if delete {
+                        self.kitty_img.remove_data_for_id(image_id);
+                    }
+                }
+                None => log::debug!("no image has the number {image_number}"),
+            },
+            KittyImageDelete::AtCursorPosition { delete } => {
+                let col = self.cursor.x;
+                let row = self.screen().visible_row_to_stable_row(self.cursor.y);
+                self.kitty_delete_placements_where(delete, |info| info.covers(col, row));
+            }
+            KittyImageDelete::DeleteAt { x, y, delete } => {
+                let col = x.saturating_sub(1) as usize;
+                let row = self.kitty_screen_row(y);
+                self.kitty_delete_placements_where(delete, |info| info.covers(col, row));
+            }
+            KittyImageDelete::DeleteAtZ { x, y, z, delete } => {
+                let col = x.saturating_sub(1) as usize;
+                let row = self.kitty_screen_row(y);
+                self.kitty_delete_placements_where(delete, |info| {
+                    info.z_index == z && info.covers(col, row)
+                });
+            }
+            KittyImageDelete::DeleteColumn { x, delete } => {
+                let col = x.saturating_sub(1) as usize;
+                self.kitty_delete_placements_where(delete, |info| info.covers_col(col));
+            }
+            KittyImageDelete::DeleteRow { y, delete } => {
+                let row = self.kitty_screen_row(y);
+                self.kitty_delete_placements_where(delete, |info| info.covers_row(row));
+            }
+            KittyImageDelete::DeleteZ { z, delete } => {
+                self.kitty_delete_placements_where(delete, |info| info.z_index == z);
+            }
+            KittyImageDelete::AnimationFrames { .. } => self.kitty_delete_animation_frames(),
+        }
+    }
+
+    /// Takes the frames after the first off every animated image: it stays,
+    /// as a single image, and what the other frames held is given back.
+    fn kitty_delete_animation_frames(&mut self) {
+        let mut shrunk = vec![];
+        for (image_id, image) in &self.kitty_img.id_to_data {
+            let mut data = image.data();
+            let single = match &mut *data {
+                ImageDataType::AnimRgba8 {
+                    width,
+                    height,
+                    frames,
+                    hashes,
+                    ..
+                } if !frames.is_empty() => {
+                    let first = std::mem::take(&mut frames[0]);
+                    let len = first.len();
+                    Some((
+                        ImageDataType::Rgba8 {
+                            width: *width,
+                            height: *height,
+                            data: first,
+                            hash: hashes[0],
+                        },
+                        len,
+                    ))
+                }
+                _ => None,
+            };
+            if let Some((single, len)) = single {
+                *data = single;
+                shrunk.push((*image_id, len));
+            }
+        }
+        for (image_id, now) in shrunk {
+            let before = self.kitty_img.sizes.insert(image_id, now).unwrap_or(now);
+            self.kitty_img.used_memory = self
+                .kitty_img
+                .used_memory
+                .saturating_sub(before.saturating_sub(now));
+        }
     }
 
     fn kitty_remove_placement_from_model(
@@ -342,6 +510,7 @@ impl TerminalState {
         }
         if delete {
             self.kitty_img.id_to_data.clear();
+            self.kitty_img.sizes.clear();
             self.kitty_img.used_memory = 0;
             self.kitty_img.number_to_id.clear();
         }
@@ -597,6 +766,27 @@ impl TerminalState {
             Some(n) => n.into(),
         });
 
+        // A frame that is added is held as well: the room for it is asked for
+        // before it is made.
+        let adds_a_frame = match &*anim {
+            ImageDataType::Rgba8 { .. } => matches!(frame.frame_number, Some(2) | None),
+            ImageDataType::AnimRgba8 { frames, .. } => {
+                frame.frame_number.unwrap_or(frames.len() as u32 + 1) == frames.len() as u32 + 1
+            }
+            _ => false,
+        };
+        let frame_bytes = match &*anim {
+            ImageDataType::Rgba8 { data, .. } => data.len(),
+            ImageDataType::AnimRgba8 { frames, .. } => frames.first().map_or(0, Vec::len),
+            _ => 0,
+        };
+        anyhow::ensure!(
+            !adds_a_frame || self.kitty_img.has_room_for(frame_bytes),
+            "no room for another frame of image {}: the images hold {} bytes",
+            image_id,
+            self.kitty_img.used_memory
+        );
+
         match &mut *anim {
             ImageDataType::EncodedLease(_) | ImageDataType::EncodedFile(_) => {
                 anyhow::bail!("Expected decoded image for image id {}", image_id)
@@ -731,6 +921,11 @@ impl TerminalState {
             }
         }
 
+        // The frame is there: it is counted with the image.
+        drop(anim);
+        if adds_a_frame {
+            self.kitty_img.grew_by(image_id, frame_bytes);
+        }
         Ok(())
     }
 
@@ -750,9 +945,9 @@ impl TerminalState {
             }
             (Some(id), None) => (id, None),
             (None, Some(no)) => {
-                let id = self.kitty_img.max_image_id + 1;
-                self.kitty_img.number_to_id.insert(no, id);
-                (id, Some(no))
+                // The number is given to the id once the image is held: a
+                // transmission that fails leaves no mapping behind.
+                (self.kitty_img.max_image_id + 1, Some(no))
             }
         };
 
@@ -761,10 +956,23 @@ impl TerminalState {
             .load_data()
             .context("data should have been materialized in coalesce_kitty_accumulation")?;
 
+        // What the data may inflate to: known for the formats that say their
+        // size, and the budget of the images for the others.
+        let inflate_limit = match (&transmit.format, transmit.width, transmit.height) {
+            (None | Some(KittyImageFormat::Rgba), Some(w), Some(h)) => {
+                check_image_dimensions(w, h)?;
+                w as usize * h as usize * 4
+            }
+            (Some(KittyImageFormat::Rgb), Some(w), Some(h)) => {
+                check_image_dimensions(w, h)?;
+                w as usize * h as usize * 3
+            }
+            _ => self.kitty_img.budget,
+        };
         let data = match transmit.compression {
             KittyImageCompression::None => data,
             KittyImageCompression::Deflate => {
-                miniz_oxide::inflate::decompress_to_vec_zlib(&data)
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data, inflate_limit)
                     .map_err(|e| anyhow::anyhow!("decompressing data: {:?}", e))?
             }
         };
@@ -828,6 +1036,9 @@ impl TerminalState {
             .raw_image_to_image_data(img)
             .context("storing image data")?;
         self.kitty_img.record_id_to_data(image_id, img);
+        if let Some(number) = image_number {
+            self.kitty_img.number_to_id.insert(number, image_id);
+        }
 
         if image_number.is_some() {
             self.kitty_send_response(
@@ -842,10 +1053,35 @@ impl TerminalState {
         Ok(image_id)
     }
 
+    /// Holds a chunk of a transmission until the last one comes. What is held
+    /// is limited: past the limit the chunks are let go of.
+    fn kitty_accumulate(&mut self, img: KittyImage) -> anyhow::Result<()> {
+        let state = &mut self.kitty_img;
+        let bytes = kitty_payload_len(&img);
+        if state.accumulator.len() >= state.max_accumulated_chunks
+            || state.accumulated_bytes.saturating_add(bytes) > state.max_accumulated_bytes
+        {
+            state.clear_accumulation();
+            anyhow::bail!("a transmission in too many or too large chunks is dropped");
+        }
+        state.accumulated_bytes += bytes;
+        state.accumulator.push(img);
+        Ok(())
+    }
+
     fn coalesce_kitty_accumulation(&mut self, img: KittyImage) -> anyhow::Result<KittyImage> {
         if self.kitty_img.accumulator.is_empty() {
             Ok(img)
         } else {
+            if self
+                .kitty_img
+                .accumulated_bytes
+                .saturating_add(kitty_payload_len(&img))
+                > self.kitty_img.max_accumulated_bytes
+            {
+                self.kitty_img.clear_accumulation();
+                anyhow::bail!("a transmission in too many or too large chunks is dropped");
+            }
             let mut data = vec![];
             let mut trans;
             let place;
@@ -882,6 +1118,7 @@ impl TerminalState {
                     _ => unreachable!(),
                 }
             }
+            self.kitty_img.accumulated_bytes = 0;
 
             let mut b64_decoded = vec![];
             for mut data in data.into_iter() {
@@ -915,6 +1152,61 @@ impl TerminalState {
                 })
             }
         }
+    }
+}
+
+/// The bytes of data that a chunk of a transmission carries.
+fn kitty_payload_len(img: &KittyImage) -> usize {
+    let transmit = match img {
+        KittyImage::TransmitData { transmit, .. }
+        | KittyImage::TransmitDataAndDisplay { transmit, .. } => transmit,
+        _ => return 0,
+    };
+    match &transmit.data {
+        KittyImageData::Direct(text) => text.len(),
+        KittyImageData::DirectBin(bytes) => bytes.len(),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+impl TerminalState {
+    /// What the images are counted as holding.
+    pub(crate) fn kitty_used_memory(&self) -> usize {
+        self.kitty_img.used_memory
+    }
+
+    pub(crate) fn kitty_image_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.kitty_img.id_to_data.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub(crate) fn kitty_placement_count(&self) -> usize {
+        self.kitty_img.placements.len()
+    }
+
+    pub(crate) fn kitty_id_for_number(&self, number: u32) -> Option<u32> {
+        self.kitty_img.number_to_id.get(&number).copied()
+    }
+
+    pub(crate) fn kitty_accumulated_bytes(&self) -> usize {
+        self.kitty_img.accumulated_bytes
+    }
+
+    pub(crate) fn kitty_accumulated_chunks(&self) -> usize {
+        self.kitty_img.accumulator.len()
+    }
+
+    pub(crate) fn kitty_set_limits_for_test(
+        &mut self,
+        budget: usize,
+        max_accumulated_bytes: usize,
+        max_accumulated_chunks: usize,
+    ) {
+        self.kitty_img.budget = budget;
+        self.kitty_img.max_accumulated_bytes = max_accumulated_bytes;
+        self.kitty_img.max_accumulated_chunks = max_accumulated_chunks;
     }
 }
 
