@@ -273,8 +273,13 @@ fn check_file_link(rest: &str) -> Result<(), LinkRefused> {
 
 /// Opens a link from the terminal, if `check_terminal_link` allows it.
 pub fn open_link_from_terminal(link: &str) -> Result<(), LinkRefused> {
+    open_checked(link, open_url)
+}
+
+/// The check, and then `open` for what passed it (and for nothing else).
+fn open_checked(link: &str, open: impl FnOnce(&str)) -> Result<(), LinkRefused> {
     check_terminal_link(link)?;
-    open_url(link.trim());
+    open(link.trim());
     Ok(())
 }
 
@@ -428,5 +433,39 @@ mod link_tests {
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
         assert_eq!(percent_decode("%4"), "%4");
+    }
+}
+
+#[cfg(test)]
+mod open_checked_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn opened_by(link: &str) -> (Result<(), LinkRefused>, Vec<String>) {
+        let opened = RefCell::new(vec![]);
+        let result = open_checked(link, |url| opened.borrow_mut().push(url.to_string()));
+        (result, opened.into_inner())
+    }
+
+    #[test]
+    fn a_link_that_passes_is_opened_once_without_the_edges() {
+        let (result, opened) = opened_by("  https://example.com/a  ");
+        assert!(result.is_ok());
+        assert_eq!(opened, ["https://example.com/a"]);
+    }
+
+    #[test]
+    fn a_link_that_is_refused_is_not_opened() {
+        for link in [
+            "file:///C:/Windows/System32/calc.exe",
+            "file://server/share/x.txt",
+            "ms-msdt:/id PCWDiagnostic",
+            "https://example.com/\u{7}bell",
+            "",
+        ] {
+            let (result, opened) = opened_by(link);
+            assert!(result.is_err(), "{link:?} was not refused");
+            assert!(opened.is_empty(), "{link:?} was opened");
+        }
     }
 }
