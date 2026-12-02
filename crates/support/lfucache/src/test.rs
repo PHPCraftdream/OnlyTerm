@@ -492,3 +492,177 @@ fn basic() {
 "#
     );
 }
+
+/// A key whose `Hash` can be made to panic or to give another value than at
+/// the insertion, like a user type with interior mutability would.
+#[derive(Clone, Debug)]
+struct ProbeKey {
+    id: u32,
+    poisoned: Rc<std::cell::Cell<bool>>,
+    salt: Rc<std::cell::Cell<u64>>,
+}
+
+impl ProbeKey {
+    fn standalone(id: u32) -> Self {
+        Self::shared(id, &Rc::default(), &Rc::default())
+    }
+
+    fn shared(
+        id: u32,
+        poisoned: &Rc<std::cell::Cell<bool>>,
+        salt: &Rc<std::cell::Cell<u64>>,
+    ) -> Self {
+        Self {
+            id,
+            poisoned: Rc::clone(poisoned),
+            salt: Rc::clone(salt),
+        }
+    }
+}
+
+impl PartialEq for ProbeKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for ProbeKey {}
+
+impl Hash for ProbeKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        assert!(!self.poisoned.get(), "hashed a poisoned key");
+        self.id.hash(state);
+        self.salt.get().hash(state);
+    }
+}
+
+/// A value whose `Drop` panics while armed.
+struct DropBomb(Rc<std::cell::Cell<bool>>);
+
+impl Drop for DropBomb {
+    fn drop(&mut self) {
+        if self.0.get() && !std::thread::panicking() {
+            panic!("drop of an armed value");
+        }
+    }
+}
+
+/// Every index holds the same entries, and every entry sits in the bucket its
+/// stored hash points to.
+fn assert_consistent<K, V, S>(cache: &LfuCache<K, V, S>) {
+    k9::assert_equal!(cache.frequency_index.iter().count(), cache.len, "frequency");
+    k9::assert_equal!(cache.recency_index.iter().count(), cache.len, "recency");
+    let mut hashed = 0;
+    for (index, bucket) in cache.buckets.iter().enumerate() {
+        for entry in bucket.iter() {
+            hashed += 1;
+            k9::assert_equal!(
+                (entry.hash as usize) % cache.buckets.len(),
+                index,
+                "bucket of an entry"
+            );
+        }
+    }
+    k9::assert_equal!(hashed, cache.len, "hash buckets");
+}
+
+#[test]
+fn eviction_does_not_hash_the_stored_key() {
+    let poisoned = Rc::new(std::cell::Cell::new(false));
+    let salt = Rc::new(std::cell::Cell::new(0));
+    let mut cache: LfuCache<ProbeKey, u32> = LfuCache::with_capacity(40);
+    for id in 0..40 {
+        cache.put(ProbeKey::shared(id, &poisoned, &salt), id);
+    }
+
+    // From here on hashing a stored key panics; evicting one must not do it.
+    poisoned.set(true);
+    cache.put(ProbeKey::standalone(100), 100);
+
+    k9::assert_equal!(cache.len(), 40);
+    assert_consistent(&cache);
+    k9::assert_equal!(cache.get(&ProbeKey::standalone(100)), Some(&100));
+}
+
+#[test]
+fn growing_the_hash_does_not_hash_the_stored_keys() {
+    let poisoned = Rc::new(std::cell::Cell::new(false));
+    let salt = Rc::new(std::cell::Cell::new(0));
+    let mut cache: LfuCache<ProbeKey, u32> = LfuCache::with_capacity(40);
+    k9::assert_equal!(cache.buckets.len(), 4);
+    for id in 0..2 {
+        cache.put(ProbeKey::shared(id, &poisoned, &salt), id);
+    }
+
+    // The third entry makes the buckets grow, which moves the first two.
+    poisoned.set(true);
+    cache.put(ProbeKey::standalone(2), 2);
+
+    k9::assert_equal!(cache.buckets.len(), 8);
+    assert_consistent(&cache);
+    for id in 0..3 {
+        k9::assert_equal!(cache.get(&ProbeKey::standalone(id)), Some(&id));
+    }
+}
+
+#[test]
+fn eviction_unlinks_from_the_bucket_the_entry_was_put_in() {
+    let poisoned = Rc::new(std::cell::Cell::new(false));
+    let salt = Rc::new(std::cell::Cell::new(0));
+    let mut cache: LfuCache<ProbeKey, u32> = LfuCache::with_capacity(40);
+    for id in 0..40 {
+        cache.put(ProbeKey::shared(id, &poisoned, &salt), id);
+    }
+
+    // The stored keys now hash to other values than when they were put.
+    salt.set(7);
+    for id in 100..140 {
+        cache.put(ProbeKey::standalone(id), id);
+        // Used once, so that the old entries (never used) are the ones to go.
+        cache.get(&ProbeKey::standalone(id));
+        assert_consistent(&cache);
+    }
+
+    k9::assert_equal!(cache.len(), 40);
+    for id in 100..140 {
+        k9::assert_equal!(cache.get(&ProbeKey::standalone(id)), Some(&id));
+    }
+}
+
+#[test]
+fn replacing_a_value_whose_drop_panics_keeps_the_indices_in_step() {
+    let armed = Rc::new(std::cell::Cell::new(false));
+    let mut cache = LfuCacheU64::<DropBomb>::with_capacity(8);
+    cache.put(1, DropBomb(Rc::clone(&armed)));
+    cache.put(2, DropBomb(Rc::default()));
+
+    armed.set(true);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cache.put(1, DropBomb(Rc::default()));
+    }));
+
+    assert!(result.is_err(), "the old value was dropped");
+    k9::assert_equal!(cache.len(), 2);
+    assert_consistent(&cache);
+}
+
+#[test]
+fn evicting_a_value_whose_drop_panics_keeps_the_indices_in_step() {
+    let armed = Rc::new(std::cell::Cell::new(false));
+    let mut cache = LfuCacheU64::<DropBomb>::with_capacity(8);
+    // Key 0 is the least used, so it is the one evicted.
+    cache.put(0, DropBomb(Rc::clone(&armed)));
+    for id in 1..8 {
+        cache.put(id, DropBomb(Rc::default()));
+        cache.get(&id);
+    }
+
+    armed.set(true);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cache.put(8, DropBomb(Rc::default()));
+    }));
+
+    assert!(result.is_err(), "the evicted value was dropped");
+    k9::assert_equal!(cache.len(), 7);
+    assert_consistent(&cache);
+}
