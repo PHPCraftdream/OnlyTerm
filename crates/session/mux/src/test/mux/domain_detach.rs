@@ -715,3 +715,40 @@ fn resize_during_spawn_cleans_up_a_split_that_no_longer_fits() {
     assert_eq!(*spawned.windows_lock_was_free_on_kill.lock(), Some(true));
     Mux::shutdown();
 }
+
+#[test]
+fn panes_in_window_lists_the_panes_and_lets_go_of_the_windows() {
+    let _test_guard = TEST_LOCK.lock();
+    let _mux_guard = MUX_TEST_GUARD.lock();
+    let mux = Arc::new(Mux::new(None));
+    Mux::set_mux(&mux);
+
+    let first = ProbePane::new(1);
+    let second = ProbePane::new(2);
+    let tab = Arc::new(crate::tab::Tab::new(&TerminalSize::default()));
+    tab.assign_pane(&(Arc::clone(&first) as Arc<dyn Pane>));
+    tab.split_and_insert(
+        0,
+        SplitRequest::default(),
+        Arc::clone(&second) as Arc<dyn Pane>,
+    )
+    .expect("split should succeed");
+    let mut window = Window::new(None, None);
+    let window_id = window.window_id();
+    window.push(&tab);
+    mux.insert_window_for_test(window_id, window);
+
+    let mut listed: Vec<PaneId> = mux
+        .panes_in_window(window_id)
+        .iter()
+        .map(|pane| pane.pane_id())
+        .collect();
+    listed.sort_unstable();
+    let mut expected = vec![first.pane_id(), second.pane_id()];
+    expected.sort_unstable();
+    assert_eq!(listed, expected);
+    // A caller that now locks the terminals must not be holding the windows.
+    assert!(mux.probe_windows_try_write(), "the windows are still held");
+    assert!(mux.panes_in_window(window_id + 1000).is_empty());
+    Mux::shutdown();
+}

@@ -447,7 +447,17 @@ impl onlyterm_term::DeviceControlHandler for LocalPaneDCSHandler {
                         let pane = pane.downcast_ref::<LocalPane>().unwrap();
                         pane.tmux_domain.lock().take();
                     }
-                    mux.domain_was_detached(tmux.domain_id);
+                    // This runs with the terminal of this pane locked. Detaching
+                    // takes the windows for writing and kills panes, while the GUI
+                    // may hold the windows for reading and wait for a terminal:
+                    // so it is done later, from the main thread.
+                    let domain_id = tmux.domain_id;
+                    onlyterm_promise::spawn::spawn_into_main_thread(async move {
+                        if let Some(mux) = Mux::try_get() {
+                            mux.domain_was_detached(domain_id);
+                        }
+                    })
+                    .detach();
                 }
             }
             DeviceControlMode::Data(c) => {
@@ -798,6 +808,8 @@ impl Drop for LocalPane {
     }
 }
 
+#[cfg(test)]
+mod dcs_tests;
 /// Task #237: `kill()` sends a soft `\x03` interrupt (the same byte the
 /// user's physical Ctrl+C writes) and then takes `self.pty` out to
 /// `None`, deferring the actual pty drop to a background thread so

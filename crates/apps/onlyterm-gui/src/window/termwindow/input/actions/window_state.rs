@@ -31,11 +31,13 @@ impl TermWindow {
         self.palette.take();
 
         let mux = Mux::get();
-        let window = match mux.get_window(self.mux_window_id) {
-            Some(window) => window,
+        // The window is let go of at once: it is read again below, and a
+        // second read of the lock waits for a writer that waits for the first.
+        let tab_count = match mux.get_window(self.mux_window_id) {
+            Some(window) => window.len(),
             _ => return,
         };
-        if window.len() == 1 {
+        if tab_count == 1 {
             self.show_tab_bar = config.enable_tab_bar && !config.hide_tab_bar_if_only_one_tab;
         } else {
             self.show_tab_bar = config.enable_tab_bar;
@@ -101,13 +103,13 @@ impl TermWindow {
             log::error!("Failed to load font configuration: {:#}", err);
         }
 
-        if let Some(window) = mux.get_window(self.mux_window_id) {
+        {
             let term_config: Arc<dyn TerminalConfiguration> =
                 Arc::new(TermConfig::with_config(config.clone()));
-            for tab in window.iter() {
-                for pane in tab.iter_panes_ignoring_zoom() {
-                    pane.pane.set_config(Arc::clone(&term_config));
-                }
+            // Setting the configuration locks the terminal of a pane: the
+            // windows are not held meanwhile.
+            for pane in mux.panes_in_window(self.mux_window_id) {
+                pane.set_config(Arc::clone(&term_config));
             }
             for state in self.pane_state.borrow().values() {
                 if let Some(overlay) = &state.overlay {
