@@ -15,8 +15,13 @@ use parking_lot::{Condvar, Mutex};
 use portable_pty::CommandBuilder;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use termwiz::tmux_cc::*;
+
+/// How much output of a pane that is not attached yet is kept for it. Past
+/// that the oldest output is dropped.
+const MAX_BACKLOG_BYTES: usize = 1024 * 1024;
 
 pub mod commands;
 pub(crate) mod pty;
@@ -83,6 +88,17 @@ pub(crate) struct TmuxDomainState {
     pub attach_state: Mutex<AttachState>,
     pending_splits: Mutex<VecDeque<onlyterm_promise::Promise<TmuxPaneId>>>,
     pub backlog: Mutex<HashMap<TmuxPaneId, Vec<u8>>>,
+    /// Whether the domain has its subscription to the mux notifications.
+    subscribed: AtomicBool,
+}
+
+/// The pane is gone from the session: whoever waits for its process to end
+/// is let go.
+pub(crate) fn release_remote_pane(pane: &RefTmuxRemotePane) {
+    let active_lock = Arc::clone(&pane.lock().active_lock);
+    let (lock, condvar) = &*active_lock;
+    *lock.lock() = true;
+    condvar.notify_all();
 }
 
 pub struct TmuxDomain {
@@ -164,7 +180,7 @@ impl TmuxDomainState {
                     } else {
                         // the output may come early then pane is ready, in this case we
                         // backlog it
-                        self.backlog.lock().insert(*pane, text.to_vec());
+                        self.add_to_backlog(*pane, text);
                         log::debug!("Tmux pane {} havn't been attached", pane);
                     }
                 }
@@ -286,23 +302,29 @@ impl TmuxDomainState {
         *self.state.lock() = State::Exit;
         // The pane map is let go of before the panes are woken and before the
         // queue is touched.
-        let active_locks: Vec<_> = {
-            let pane_map = self.remote_panes.lock();
-            pane_map
-                .values()
-                .map(|pane| Arc::clone(&pane.lock().active_lock))
-                .collect()
-        };
-        for active_lock in active_locks {
-            let (lock, condvar) = &*active_lock;
-            *lock.lock() = true;
-            condvar.notify_all();
+        let panes: Vec<RefTmuxRemotePane> = self.remote_panes.lock().values().cloned().collect();
+        for pane in &panes {
+            release_remote_pane(pane);
         }
         self.cmd_queue.as_ref().lock().clear();
         // A dropped promise fails its future: the splits that wait for a pane
         // that will not come are told so.
         let splits = std::mem::take(&mut *self.pending_splits.lock());
         drop(splits);
+    }
+
+    /// Keeps output that came before its pane was attached, after what came
+    /// before it: a second block does not replace the first. What is kept is
+    /// limited; past the limit the oldest output goes.
+    fn add_to_backlog(&self, pane: TmuxPaneId, text: &[u8]) {
+        let mut backlog = self.backlog.lock();
+        let kept = backlog.entry(pane).or_default();
+        kept.extend_from_slice(text);
+        if kept.len() > MAX_BACKLOG_BYTES {
+            let excess = kept.len() - MAX_BACKLOG_BYTES;
+            kept.drain(..excess);
+            log::warn!("tmux pane {pane}: more than {MAX_BACKLOG_BYTES} bytes of output came before the pane was attached; the oldest was dropped");
+        }
     }
 
     /// Asks tmux for a split and returns the future of the pane that comes of it.
@@ -433,6 +455,7 @@ impl TmuxDomain {
             attach_state: Mutex::new(AttachState::Init),
             pending_splits: Mutex::new(VecDeque::default()),
             backlog: Mutex::new(HashMap::default()),
+            subscribed: AtomicBool::new(false),
         });
 
         Self { inner }

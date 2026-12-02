@@ -3,6 +3,7 @@
 //! holds a lock that the thread owning the queue may need.
 use super::*;
 use crate::test::{MUX_TEST_GUARD, TEST_LOCK};
+use crate::MuxNotification;
 use std::future::Future as _;
 use std::pin::Pin;
 use std::sync::Once;
@@ -324,4 +325,181 @@ fn list_commands_does_not_hold_the_session_while_it_waits_for_the_queue() {
     assert_eq!(inner.cmd_queue.lock().len(), 1);
     assert!(inner.support_commands.lock().contains_key("list-windows"));
     Mux::shutdown();
+}
+
+fn tab_with_panes(tab_id: TabId, window: TmuxWindowId, panes: &[TmuxPaneId]) -> TmuxTab {
+    TmuxTab {
+        tab_id,
+        tmux_window_id: window,
+        layout_csum: String::new(),
+        panes: panes.iter().copied().collect(),
+    }
+}
+
+#[test]
+fn output_that_comes_before_its_pane_is_kept_in_order() {
+    let domain = TmuxDomain::new(1);
+
+    domain.inner.advance(&[
+        Event::Output {
+            pane: 5,
+            text: b"one ".to_vec(),
+        },
+        Event::Output {
+            pane: 5,
+            text: b"two".to_vec(),
+        },
+        Event::Output {
+            pane: 6,
+            text: b"other".to_vec(),
+        },
+    ]);
+
+    let backlog = domain.inner.backlog.lock();
+    assert_eq!(backlog.get(&5).map(Vec::as_slice), Some(&b"one two"[..]));
+    assert_eq!(backlog.get(&6).map(Vec::as_slice), Some(&b"other"[..]));
+}
+
+#[test]
+fn the_backlog_of_a_pane_is_limited_and_keeps_the_newest_output() {
+    let domain = TmuxDomain::new(1);
+    let block = MAX_BACKLOG_BYTES * 3 / 5;
+
+    domain.inner.add_to_backlog(5, &vec![b'a'; block]);
+    domain.inner.add_to_backlog(5, &vec![b'b'; block]);
+
+    let backlog = domain.inner.backlog.lock();
+    let kept = backlog.get(&5).unwrap();
+    assert_eq!(kept.len(), MAX_BACKLOG_BYTES);
+    assert!(
+        kept.ends_with(&vec![b'b'; block]),
+        "the newest output is kept whole"
+    );
+    assert_eq!(
+        kept[0], b'a',
+        "what is left of the older output comes first"
+    );
+}
+
+#[test]
+fn closing_one_pane_of_a_live_session_releases_it() {
+    let _test = TEST_LOCK.lock();
+    let _mux_guard = MUX_TEST_GUARD.lock();
+    let mux = Arc::new(Mux::new(None));
+    Mux::set_mux(&mux);
+    let domain = TmuxDomain::new(1);
+    let (closing, closing_flag) = remote_pane(5);
+    let (staying, staying_flag) = remote_pane(6);
+    domain.inner.remote_panes.lock().insert(5, closing);
+    domain.inner.remote_panes.lock().insert(6, staying);
+    domain
+        .inner
+        .gui_tabs
+        .lock()
+        .insert(1, tab_with_panes(900, 1, &[5, 6]));
+
+    // tmux says that only pane 6 is left of window 1.
+    domain
+        .inner
+        .remove_detached_pane(1, &[6].into_iter().collect())
+        .unwrap();
+
+    assert!(
+        domain.inner.remote_panes.lock().get(&5).is_none(),
+        "still mapped"
+    );
+    assert!(*closing_flag.0.lock(), "its waiter is not released");
+    assert!(domain.inner.remote_panes.lock().get(&6).is_some());
+    assert!(!*staying_flag.0.lock());
+    assert_eq!(
+        domain.inner.gui_tabs.lock().get(&1).unwrap().panes,
+        [6].into_iter().collect()
+    );
+    Mux::shutdown();
+}
+
+#[test]
+fn closing_a_window_releases_all_its_panes() {
+    let _test = TEST_LOCK.lock();
+    let _mux_guard = MUX_TEST_GUARD.lock();
+    let mux = Arc::new(Mux::new(None));
+    Mux::set_mux(&mux);
+    let domain = TmuxDomain::new(1);
+    let (first, first_flag) = remote_pane(5);
+    let (second, second_flag) = remote_pane(6);
+    let (other, other_flag) = remote_pane(7);
+    domain.inner.remote_panes.lock().insert(5, first);
+    domain.inner.remote_panes.lock().insert(6, second);
+    domain.inner.remote_panes.lock().insert(7, other);
+    domain
+        .inner
+        .gui_tabs
+        .lock()
+        .insert(1, tab_with_panes(900, 1, &[5, 6]));
+    domain
+        .inner
+        .gui_tabs
+        .lock()
+        .insert(2, tab_with_panes(901, 2, &[7]));
+
+    domain.inner.remove_detached_window(1).unwrap();
+
+    assert!(*first_flag.0.lock() && *second_flag.0.lock());
+    assert!(domain.inner.remote_panes.lock().get(&5).is_none());
+    assert!(domain.inner.remote_panes.lock().get(&6).is_none());
+    assert!(domain.inner.remote_panes.lock().get(&7).is_some());
+    assert!(!*other_flag.0.lock());
+    Mux::shutdown();
+}
+
+#[test]
+fn the_domain_subscribes_to_the_mux_once_however_often_the_session_changes() {
+    let _test = TEST_LOCK.lock();
+    let _mux_guard = MUX_TEST_GUARD.lock();
+    let mux = Arc::new(Mux::new(None));
+    Mux::set_mux(&mux);
+    let before = mux.subscriber_count();
+    let domain = TmuxDomain::new(1);
+
+    domain.inner.subscribe_notification();
+    domain.inner.subscribe_notification();
+    domain.inner.subscribe_notification();
+
+    assert_eq!(mux.subscriber_count(), before + 1);
+    Mux::shutdown();
+}
+
+#[test]
+fn the_subscription_of_a_domain_that_is_gone_ends() {
+    let _test = TEST_LOCK.lock();
+    let _mux_guard = MUX_TEST_GUARD.lock();
+    let mux = Arc::new(Mux::new(None));
+    Mux::set_mux(&mux);
+    let before = mux.subscriber_count();
+    // The domain is not registered with the mux, as one that was removed.
+    let domain = TmuxDomain::new(1);
+    domain.inner.subscribe_notification();
+    assert_eq!(mux.subscriber_count(), before + 1);
+
+    mux.notify(MuxNotification::PaneFocused(1));
+
+    assert_eq!(mux.subscriber_count(), before);
+    Mux::shutdown();
+}
+
+#[test]
+fn a_domain_only_wants_the_notifications_it_acts_on() {
+    assert!(commands::wants_notification(&MuxNotification::PaneFocused(
+        1
+    )));
+    assert!(commands::wants_notification(
+        &MuxNotification::WindowInvalidated(1)
+    ));
+    assert!(!commands::wants_notification(&MuxNotification::PaneOutput(
+        1
+    )));
+    assert!(!commands::wants_notification(
+        &MuxNotification::PaneRemoved(1)
+    ));
+    assert!(!commands::wants_notification(&MuxNotification::Empty));
 }
