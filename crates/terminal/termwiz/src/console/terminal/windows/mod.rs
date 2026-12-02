@@ -45,51 +45,98 @@ pub struct WindowsTerminal {
     saved_input_cp: u32,
     saved_output_cp: u32,
     in_alternate_screen: bool,
+    /// `restore` has run.
+    restored: bool,
     caps: Capabilities,
 }
 
 impl Drop for WindowsTerminal {
     fn drop(&mut self) {
-        if matches!(&self.renderer, Renderer::Terminfo(_)) {
-            macro_rules! decreset {
-                ($variant:ident) => {
-                    write!(
-                        self.output_handle,
-                        "{}",
-                        CSI::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
-                            DecPrivateModeCode::$variant
-                        )))
-                    )
-                    .unwrap();
-                };
-            }
-            self.render(&[Change::CursorVisibility(
-                crate::surface::CursorVisibility::Visible,
-            )])
-            .ok();
-            decreset!(BracketedPaste);
-            decreset!(SGRMouse);
-            decreset!(AnyEventMouse);
+        // A destructor cannot return an error, and must not panic: a panic
+        // here would also skip every step of the restoring that follows it.
+        if let Err(err) = self.restore() {
+            log::warn!("failed to restore the console: {err:#}");
         }
+    }
+}
 
-        self.exit_alternate_screen().unwrap();
-        self.output_handle.flush().unwrap();
-        self.input_handle
-            .set_input_mode(self.saved_input_mode)
-            .expect("failed to restore console input mode");
-        self.input_handle
-            .set_input_cp(self.saved_input_cp)
-            .expect("failed to restore console input codepage");
-        self.output_handle
-            .set_output_mode(self.saved_output_mode)
-            .expect("failed to restore console output mode");
-        self.output_handle
-            .set_output_cp(self.saved_output_cp)
-            .expect("failed to restore console output codepage");
+/// The first error of the steps, if any. Every step has run by the time this
+/// is called, whatever the ones before it did; the other errors are logged.
+fn first_failure(steps: impl IntoIterator<Item = (&'static str, Result<()>)>) -> Result<()> {
+    let mut first = None;
+    for (what, result) in steps {
+        if let Err(err) = result {
+            log::warn!("{what}: {err:#}");
+            if first.is_none() {
+                first = Some(err);
+            }
+        }
+    }
+    match first {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
 impl WindowsTerminal {
+    /// Puts the console back as it was found. Every step is tried, whatever
+    /// happened to the one before it, and the first failure is what comes
+    /// back. It is done once: the drop of the terminal does it too, but finds
+    /// it done.
+    pub fn restore(&mut self) -> Result<()> {
+        if self.restored {
+            return Ok(());
+        }
+        self.restored = true;
+
+        let mut steps: Vec<(&'static str, Result<()>)> = vec![];
+        if matches!(&self.renderer, Renderer::Terminfo(_)) {
+            steps.push((
+                "showing the cursor",
+                self.render(&[Change::CursorVisibility(
+                    crate::surface::CursorVisibility::Visible,
+                )]),
+            ));
+            for code in [
+                DecPrivateModeCode::BracketedPaste,
+                DecPrivateModeCode::SGRMouse,
+                DecPrivateModeCode::AnyEventMouse,
+            ] {
+                steps.push((
+                    "resetting a terminal mode",
+                    write!(
+                        self.output_handle,
+                        "{}",
+                        CSI::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(code)))
+                    )
+                    .map_err(Into::into),
+                ));
+            }
+        }
+        steps.push(("leaving the alternate screen", self.exit_alternate_screen()));
+        steps.push((
+            "flushing the output",
+            self.output_handle.flush().map_err(Into::into),
+        ));
+        steps.push((
+            "restoring the console input mode",
+            self.input_handle.set_input_mode(self.saved_input_mode),
+        ));
+        steps.push((
+            "restoring the console input codepage",
+            self.input_handle.set_input_cp(self.saved_input_cp),
+        ));
+        steps.push((
+            "restoring the console output mode",
+            self.output_handle.set_output_mode(self.saved_output_mode),
+        ));
+        steps.push((
+            "restoring the console output codepage",
+            self.output_handle.set_output_cp(self.saved_output_cp),
+        ));
+        first_failure(steps)
+    }
+
     /// Create an instance using the provided capabilities, read and write
     /// handles. The read and write handles must be tty handles of this
     /// will return an error.
@@ -149,6 +196,7 @@ impl WindowsTerminal {
             saved_output_mode,
             saved_input_cp,
             saved_output_cp,
+            restored: false,
             renderer,
             input_parser,
             input_queue: VecDeque::new(),
@@ -405,5 +453,41 @@ impl Terminal for WindowsTerminal {
         WindowsTerminalWaker {
             handle: self.waker_handle.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn broke(name: &str) -> Result<()> {
+        bail!("{} broke", name)
+    }
+
+    #[test]
+    fn every_step_is_run_and_the_first_failure_is_returned() {
+        let ran = RefCell::new(vec![]);
+        let step = |name: &'static str, ok: bool| {
+            ran.borrow_mut().push(name);
+            (name, if ok { Ok(()) } else { broke(name) })
+        };
+        let steps = vec![
+            step("one", true),
+            step("two", false),
+            step("three", true),
+            step("four", false),
+        ];
+        let err = first_failure(steps).unwrap_err();
+
+        assert_eq!(*ran.borrow(), ["one", "two", "three", "four"]);
+        assert!(err.to_string().contains("two"), "{err}");
+        assert!(!err.to_string().contains("four"), "{err}");
+    }
+
+    #[test]
+    fn steps_that_all_work_are_ok() {
+        assert!(first_failure([("a", Ok(())), ("b", Ok(()))]).is_ok());
+        assert!(first_failure([]).is_ok());
     }
 }
