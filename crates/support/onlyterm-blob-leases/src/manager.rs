@@ -13,7 +13,7 @@ impl BlobManager {
 
         storage.store(content_id, data, lease_id)?;
 
-        Ok(BlobLease::make_lease(content_id, lease_id))
+        Ok(BlobLease::make_lease(storage, content_id, lease_id))
     }
 
     /// Attempt to resolve by content id
@@ -23,6 +23,6 @@ impl BlobManager {
         let lease_id = LeaseId::new();
         storage.lease_by_content(content_id, lease_id)?;
 
-        Ok(BlobLease::make_lease(content_id, lease_id))
+        Ok(BlobLease::make_lease(storage, content_id, lease_id))
     }
 }

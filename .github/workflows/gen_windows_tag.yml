@@ -99,10 +99,12 @@ jobs:
       - name: "Create pre-release"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
         shell: bash
-        run: "bash ci/retry.sh bash ci/create-release.sh ${{ github.ref_name }}"
+        run: 'case "$TAG_NAME" in ""|*[!A-Za-z0-9._-]*) echo "refusing the tag name: $TAG_NAME" >&2; exit 1;; esac && bash ci/retry.sh bash ci/create-release.sh "$TAG_NAME"'
       - name: "Upload to Tagged Release"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
         shell: bash
-        run: "bash ci/retry.sh gh release upload --clobber ${{ github.ref_name }} OnlyTerm-*.zip OnlyTerm-*.exe *.sha256"
+        run: 'case "$TAG_NAME" in ""|*[!A-Za-z0-9._-]*) echo "refusing the tag name: $TAG_NAME" >&2; exit 1;; esac && bash ci/retry.sh gh release upload --clobber "$TAG_NAME" OnlyTerm-*.zip OnlyTerm-*.exe *.sha256'

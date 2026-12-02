@@ -53,8 +53,13 @@ where
 }
 
 async fn split_pane(split: SplitPane, client_id: Option<Arc<ClientId>>) -> anyhow::Result<Pdu> {
+    Mux::get()
+        .run_as(client_id, split_pane_as_client(split))
+        .await
+}
+
+async fn split_pane_as_client(split: SplitPane) -> anyhow::Result<Pdu> {
     let mux = Mux::get();
-    let _identity = mux.with_identity(client_id);
 
     let (_pane_domain_id, window_id, tab_id) = mux
         .resolve_pane_id(split.pane_id)
@@ -82,8 +87,13 @@ async fn split_pane(split: SplitPane, client_id: Option<Arc<ClientId>>) -> anyho
 }
 
 async fn domain_spawn_v2(spawn: SpawnV2, client_id: Option<Arc<ClientId>>) -> anyhow::Result<Pdu> {
+    Mux::get()
+        .run_as(client_id, domain_spawn_v2_as_client(spawn))
+        .await
+}
+
+async fn domain_spawn_v2_as_client(spawn: SpawnV2) -> anyhow::Result<Pdu> {
     let mux = Mux::get();
-    let _identity = mux.with_identity(client_id);
 
     if spawn.attach {
         let domain = mux.resolve_spawn_tab_domain(None, &spawn.domain)?;
@@ -148,8 +158,13 @@ async fn move_pane(
     request: MovePaneToNewTab,
     client_id: Option<Arc<ClientId>>,
 ) -> anyhow::Result<Pdu> {
+    Mux::get()
+        .run_as(client_id, move_pane_as_client(request))
+        .await
+}
+
+async fn move_pane_as_client(request: MovePaneToNewTab) -> anyhow::Result<Pdu> {
     let mux = Mux::get();
-    let _identity = mux.with_identity(client_id);
 
     let (tab, window_id) = mux
         .move_pane_to_new_tab(

@@ -5,12 +5,36 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
+
+type Refs = Arc<Mutex<HashMap<ContentId, usize>>>;
 
 pub struct SimpleTempDir {
     root: TempDir,
-    refs: Mutex<HashMap<ContentId, usize>>,
+    refs: Refs,
+}
+
+/// Gives back one reference to the content, and removes its file when it was
+/// the last. A reader does this with the references of the store it was made
+/// by, which is not necessarily the one that is registered by the time it goes.
+fn release(refs: &Mutex<HashMap<ContentId, usize>>, root: &Path, content_id: ContentId) {
+    let mut refs = refs.lock().unwrap();
+    match refs.get_mut(&content_id) {
+        Some(count) if *count == 1 => {
+            let path = root.join(format!("{content_id}"));
+            if let Err(err) = std::fs::remove_file(&path) {
+                eprintln!("Failed to remove {}: {err:#}", path.display());
+            }
+            *count = 0;
+        }
+        Some(count) => {
+            *count -= 1;
+        }
+        None => {
+            // Shouldn't really happen...
+        }
+    }
 }
 
 impl SimpleTempDir {
@@ -21,7 +45,7 @@ impl SimpleTempDir {
             .tempdir()?;
         Ok(Self {
             root,
-            refs: Mutex::new(HashMap::new()),
+            refs: Refs::default(),
         })
     }
 
@@ -34,7 +58,7 @@ impl SimpleTempDir {
             .tempdir_in(path)?;
         Ok(Self {
             root,
-            refs: Mutex::new(HashMap::new()),
+            refs: Refs::default(),
         })
     }
 
@@ -50,23 +74,7 @@ impl SimpleTempDir {
     }
 
     fn del_ref(&self, content_id: ContentId) {
-        let mut refs = self.refs.lock().unwrap();
-        match refs.get_mut(&content_id) {
-            Some(count) if *count == 1 => {
-                if let Ok(path) = self.path_for_content(content_id) {
-                    if let Err(err) = std::fs::remove_file(&path) {
-                        eprintln!("Failed to remove {}: {err:#}", path.display());
-                    }
-                }
-                *count = 0;
-            }
-            Some(count) => {
-                *count -= 1;
-            }
-            None => {
-                // Shouldn't really happen...
-            }
-        }
+        release(&self.refs, self.root.path(), content_id);
     }
 }
 
@@ -120,11 +128,12 @@ impl BlobStorage for SimpleTempDir {
         std::fs::read(&path).map_err(|err| Error::StorageDirIoError(path, err))
     }
 
-    fn get_reader(&self, content_id: ContentId, lease_id: LeaseId) -> Result<BoxedReader, Error> {
+    fn get_reader(&self, content_id: ContentId, _lease_id: LeaseId) -> Result<BoxedReader, Error> {
         struct Reader {
             file: BufReader<File>,
             content_id: ContentId,
-            lease_id: LeaseId,
+            refs: Refs,
+            root: PathBuf,
         }
 
         impl BufSeekRead for Reader {}
@@ -152,9 +161,7 @@ impl BlobStorage for SimpleTempDir {
 
         impl Drop for Reader {
             fn drop(&mut self) {
-                if let Ok(s) = crate::get_storage() {
-                    s.advise_lease_dropped(self.lease_id, self.content_id).ok();
-                }
+                release(&self.refs, &self.root, self.content_id);
             }
         }
 
@@ -165,7 +172,8 @@ impl BlobStorage for SimpleTempDir {
         Ok(Box::new(Reader {
             file,
             content_id,
-            lease_id,
+            refs: Arc::clone(&self.refs),
+            root: self.root.path().to_path_buf(),
         }))
     }
 
@@ -210,13 +218,9 @@ mod tests {
         assert_eq!(storage.refs.lock().unwrap().get(&content_id), Some(&3));
 
         let path = storage.path_for_content(content_id).unwrap();
+        // The reader gives its reference back to this storage by itself.
         drop(reader);
-
-        // Reader::drop notifies the process-global storage, while this unit
-        // test owns its storage directly, so release that reference here.
-        storage
-            .advise_lease_dropped(reader_lease, content_id)
-            .unwrap();
+        assert_eq!(storage.refs.lock().unwrap().get(&content_id), Some(&2));
         storage
             .advise_lease_dropped(first_lease, content_id)
             .unwrap();

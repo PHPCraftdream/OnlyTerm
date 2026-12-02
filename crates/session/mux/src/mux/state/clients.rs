@@ -191,6 +191,26 @@ impl Mux {
         IdentityHolder { prior }
     }
 
+    /// Runs `future` as the client `id`: the identity is the active one while
+    /// the future is polled, and the one before it again whenever the future
+    /// waits. A request that awaits something must not keep its identity set
+    /// meanwhile: other requests run in that time, each as its own client,
+    /// and their identities would be put back in the order they ended rather
+    /// than the order they were set.
+    pub async fn run_as<F: std::future::Future>(
+        &self,
+        id: Option<Arc<ClientId>>,
+        future: F,
+    ) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(move |cx| {
+            // Put back when this poll ends, also if it panics.
+            let _holder = self.with_identity(id.clone());
+            future.as_mut().poll(cx)
+        })
+        .await
+    }
+
     /// Replace the identity, returning the prior identity
     pub fn replace_identity(&self, id: Option<Arc<ClientId>>) -> Option<Arc<ClientId>> {
         std::mem::replace(&mut *self.identity.write(), id)

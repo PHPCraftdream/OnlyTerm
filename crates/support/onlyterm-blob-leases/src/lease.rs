@@ -1,4 +1,4 @@
-use crate::{get_storage, BoxedReader, ContentId, Error, LeaseId};
+use crate::{BlobStorage, BoxedReader, ContentId, Error, LeaseId};
 use std::sync::Arc;
 
 /// A lease represents a handle to data in the store.
@@ -7,21 +7,47 @@ use std::sync::Arc;
 /// may guarantee to keep the data intact for its lifetime,
 /// or in some cases, it the store is being thrashed and at
 /// capacity, it may have been evicted.
+///
+/// A lease belongs to the store that issued it: reading through it and
+/// releasing it go to that store, also when another store has been registered
+/// since. The same content in the new store is a lease of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlobLease {
     inner: Arc<LeaseInner>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
 struct LeaseInner {
+    storage: Arc<dyn BlobStorage + Send + Sync + 'static>,
     pub content_id: ContentId,
     pub lease_id: LeaseId,
 }
 
+impl std::fmt::Debug for LeaseInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeaseInner")
+            .field("content_id", &self.content_id)
+            .field("lease_id", &self.lease_id)
+            .finish()
+    }
+}
+
+impl PartialEq for LeaseInner {
+    fn eq(&self, other: &Self) -> bool {
+        self.content_id == other.content_id && self.lease_id == other.lease_id
+    }
+}
+
+impl Eq for LeaseInner {}
+
 impl BlobLease {
-    pub(crate) fn make_lease(content_id: ContentId, lease_id: LeaseId) -> Self {
+    pub(crate) fn make_lease(
+        storage: Arc<dyn BlobStorage + Send + Sync + 'static>,
+        content_id: ContentId,
+        lease_id: LeaseId,
+    ) -> Self {
         Self {
             inner: Arc::new(LeaseInner {
+                storage,
                 content_id,
                 lease_id,
             }),
@@ -30,15 +56,17 @@ impl BlobLease {
 
     /// Returns a copy of the data, owned by the caller
     pub fn get_data(&self) -> Result<Vec<u8>, Error> {
-        let storage = get_storage()?;
-        storage.get_data(self.inner.content_id, self.inner.lease_id)
+        self.inner
+            .storage
+            .get_data(self.inner.content_id, self.inner.lease_id)
     }
 
     /// Returns a reader that can be used to stream/seek into
     /// the data
     pub fn get_reader(&self) -> Result<BoxedReader, Error> {
-        let storage = get_storage()?;
-        storage.get_reader(self.inner.content_id, self.inner.lease_id)
+        self.inner
+            .storage
+            .get_reader(self.inner.content_id, self.inner.lease_id)
     }
 
     pub fn content_id(&self) -> ContentId {
@@ -48,11 +76,9 @@ impl BlobLease {
 
 impl Drop for LeaseInner {
     fn drop(&mut self) {
-        if let Ok(storage) = get_storage() {
-            storage
-                .advise_lease_dropped(self.lease_id, self.content_id)
-                .ok();
-        }
+        self.storage
+            .advise_lease_dropped(self.lease_id, self.content_id)
+            .ok();
     }
 }
 
