@@ -200,13 +200,20 @@ impl RendezvousListener {
         // connection, or simply a bug on either side) -- bound it, so a
         // broken handshake fails fast with a clear error instead of
         // wedging this accept loop (and the caller waiting on it) forever.
+        // The time that is left, up to HANDSHAKE_TIMEOUT: a read that is blocked
+        // with nothing arriving ends by this, and one that is fed by the peer
+        // is cut off by the deadline below.
+        let limit = deadline.min(Instant::now() + HANDSHAKE_TIMEOUT);
+        let left = limit
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(left))
             .context("setting rendezvous handshake read timeout")?;
         stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
+            .set_write_timeout(Some(left))
             .context("setting rendezvous handshake write timeout")?;
-        let _limit = Deadline::start(&stream, deadline.min(Instant::now() + HANDSHAKE_TIMEOUT))
+        let _limit = Deadline::start(&stream, limit)
             .context("limiting the time of the rendezvous handshake")?;
         tungstenite::accept_hdr(
             stream,
