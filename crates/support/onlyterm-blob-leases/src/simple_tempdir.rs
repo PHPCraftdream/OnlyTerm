@@ -235,6 +235,29 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_store_removes_its_folder_with_what_is_in_it() {
+        // `clear_storage` drops the registered store: this is what removes the
+        // folder at exit.
+        let parent = tempfile::tempdir().unwrap();
+        let storage = SimpleTempDir::new_in(parent.path()).unwrap();
+        let data = b"left behind";
+        let id = ContentId::for_bytes(data);
+        storage.store(id, data, LeaseId::new()).unwrap();
+        let root = storage
+            .path_for_content(id)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert!(root.exists());
+
+        drop(storage);
+
+        assert!(!root.exists());
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn the_table_holds_nothing_for_content_that_is_gone() {
         let storage = SimpleTempDir::new().unwrap();
         let ids: Vec<_> = (0..20u8)

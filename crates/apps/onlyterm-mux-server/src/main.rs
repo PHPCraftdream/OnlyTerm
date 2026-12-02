@@ -421,6 +421,8 @@ fn spawn_parent_watcher(supervise_pid: Option<u32>) {
                     "Parent-watcher: parent PID {} has terminated, exiting",
                     parent_pid
                 );
+                // `exit` runs no destructors: the blob folder goes here.
+                onlyterm_blob_leases::clear_storage();
                 std::process::exit(0);
             }
             _ => {
