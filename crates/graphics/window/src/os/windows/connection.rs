@@ -443,7 +443,8 @@ fn gdi_display_name_to_friendly_monitor_names() -> anyhow::Result<HashMap<String
         };
 
         if result != WIN_ERROR_SUCCESS {
-            return Err(std::io::Error::last_os_error()).context("GetDisplayConfigBufferSizes");
+            return Err(display_config_error(result.0 as i32))
+                .context("GetDisplayConfigBufferSizes");
         }
 
         // SAFETY: `resize_with` is a safe Vec method; the only unsafe op here is
@@ -486,42 +487,30 @@ fn gdi_display_name_to_friendly_monitor_names() -> anyhow::Result<HashMap<String
         }
 
         if result != WIN_ERROR_SUCCESS {
-            return Err(std::io::Error::last_os_error()).context("QueryDisplayConfig");
+            return Err(display_config_error(result.0 as i32)).context("QueryDisplayConfig");
         }
 
         break;
     }
 
     for path in &paths {
-        // SAFETY: DISPLAYCONFIG_TARGET_DEVICE_NAME is a repr(C) POD struct; zero
-        // initialisation is valid and its `header.size` is set before use.
-        let mut target_name: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { std::mem::zeroed() };
-
-        target_name.header.adapterId = path.targetInfo.adapterId;
-        target_name.header.id = path.targetInfo.id;
-        target_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-        target_name.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+        let mut target_name = target_name_request(path);
 
         // SAFETY: `target_name` is fully initialised (adapterId/id/type/size set);
         // the pointer to its header is valid for the duration of this call.
         let result = unsafe { DisplayConfigGetDeviceInfo(&mut target_name.header) };
         if result != ERROR_SUCCESS as i32 {
-            return Err(std::io::Error::last_os_error())
+            return Err(display_config_error(result))
                 .context("DisplayConfigGetDeviceInfo DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME");
         }
 
-        // SAFETY: DISPLAYCONFIG_SOURCE_DEVICE_NAME is a repr(C) POD struct; zero
-        // initialisation is valid and its `header.size` is set before use.
-        let mut source_name: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { std::mem::zeroed() };
-        source_name.header.adapterId = path.targetInfo.adapterId;
-        source_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-        source_name.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+        let mut source_name = source_name_request(path);
 
-        // SAFETY: `source_name` is fully initialised (adapterId/type/size set);
+        // SAFETY: `source_name` is fully initialised (adapterId/id/type/size set);
         // the pointer to its header is valid for the duration of this call.
         let result = unsafe { DisplayConfigGetDeviceInfo(&mut source_name.header) };
         if result != ERROR_SUCCESS as i32 {
-            return Err(std::io::Error::last_os_error())
+            return Err(display_config_error(result))
                 .context("DisplayConfigGetDeviceInfo DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME");
         }
 
@@ -531,4 +520,84 @@ fn gdi_display_name_to_friendly_monitor_names() -> anyhow::Result<HashMap<String
         map.insert(gdi_name, name);
     }
     Ok(map)
+}
+
+/// The error for a code that a display config function returns: they hand the
+/// code back, they do not set the last error of the thread (which is then
+/// about something else).
+fn display_config_error(code: i32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(code)
+}
+
+/// The request for the name of the monitor at the target of `path`.
+fn target_name_request(path: &DISPLAYCONFIG_PATH_INFO) -> DISPLAYCONFIG_TARGET_DEVICE_NAME {
+    // SAFETY: DISPLAYCONFIG_TARGET_DEVICE_NAME is a repr(C) POD struct; zero
+    // initialisation is valid and its `header.size` is set before use.
+    let mut request: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { std::mem::zeroed() };
+    request.header.adapterId = path.targetInfo.adapterId;
+    request.header.id = path.targetInfo.id;
+    request.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    request.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+    request
+}
+
+/// The request for the GDI name of the source of `path`: the adapter and the
+/// id of the *source* (the target has another pair, and names another thing).
+fn source_name_request(path: &DISPLAYCONFIG_PATH_INFO) -> DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+    // SAFETY: DISPLAYCONFIG_SOURCE_DEVICE_NAME is a repr(C) POD struct; zero
+    // initialisation is valid and its `header.size` is set before use.
+    let mut request: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { std::mem::zeroed() };
+    request.header.adapterId = path.sourceInfo.adapterId;
+    request.header.id = path.sourceInfo.id;
+    request.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    request.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+    request
+}
+
+#[cfg(test)]
+mod display_config_tests {
+    use super::*;
+
+    fn path_with_distinct_ids() -> DISPLAYCONFIG_PATH_INFO {
+        // SAFETY: DISPLAYCONFIG_PATH_INFO is a repr(C) POD struct; zero is valid.
+        let mut path: DISPLAYCONFIG_PATH_INFO = unsafe { std::mem::zeroed() };
+        path.sourceInfo.adapterId.LowPart = 1;
+        path.sourceInfo.id = 10;
+        path.targetInfo.adapterId.LowPart = 2;
+        path.targetInfo.id = 20;
+        path
+    }
+
+    #[test]
+    fn the_source_name_is_asked_for_by_the_source_adapter_and_id() {
+        let request = source_name_request(&path_with_distinct_ids());
+        assert_eq!(request.header.adapterId.LowPart, 1);
+        assert_eq!(request.header.id, 10);
+        assert_eq!(
+            request.header.r#type,
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME
+        );
+        assert_eq!(
+            request.header.size as usize,
+            std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>()
+        );
+    }
+
+    #[test]
+    fn the_target_name_is_asked_for_by_the_target_adapter_and_id() {
+        let request = target_name_request(&path_with_distinct_ids());
+        assert_eq!(request.header.adapterId.LowPart, 2);
+        assert_eq!(request.header.id, 20);
+        assert_eq!(
+            request.header.r#type,
+            DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME
+        );
+    }
+
+    #[test]
+    fn a_returned_code_becomes_that_os_error() {
+        // ERROR_INVALID_PARAMETER: what is returned is what is reported, not
+        // whatever the last error of the thread happens to be.
+        assert_eq!(display_config_error(87).raw_os_error(), Some(87));
+    }
 }
