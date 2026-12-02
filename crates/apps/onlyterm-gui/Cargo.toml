@@ -133,6 +133,7 @@ winapi = { workspace=true, features = [
     "winsock2",
     "libloaderapi",
     "shellapi",
+    "processthreadsapi",
 ]}
 windows = { workspace=true, features = [
     "Win32_UI_Shell",

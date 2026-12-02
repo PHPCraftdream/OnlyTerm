@@ -178,7 +178,7 @@ pub fn spawn_elevated_single_pane(
 
     // Step 1: Bind the rendezvous listener FIRST, before spawning anything.
     // See `RendezvousListener::bind`'s doc comment for why this ordering matters.
-    let listener = match onlyterm_elevated_transport::RendezvousListener::bind() {
+    let mut listener = match onlyterm_elevated_transport::RendezvousListener::bind() {
         Ok(listener) => listener,
         Err(err) => {
             log::error!(
@@ -266,6 +266,16 @@ pub fn spawn_elevated_single_pane(
 
     // Success: we now own the process handle (must CloseHandle it on every return path)
     let h_process = sei.hProcess;
+
+    // Only the process that was just started may connect: the token is on its
+    // command line, where other processes of this user can read it.
+    // SAFETY: h_process is a valid process handle returned by ShellExecuteExW.
+    let child_pid = unsafe { winapi::um::processthreadsapi::GetProcessId(h_process) };
+    if child_pid != 0 {
+        listener.expect_peer_process(child_pid);
+    } else {
+        log::warn!("spawn_elevated_single_pane: could not read the pid of the elevated process");
+    }
 
     // Build the child_exited closure for RendezvousListener::accept.
     // This uses WaitForSingleObject with timeout=0 to check liveness without blocking.

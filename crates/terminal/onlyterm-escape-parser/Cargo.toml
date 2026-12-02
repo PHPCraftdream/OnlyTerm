@@ -61,6 +61,7 @@ docs = ["use_serde", "image", "tmux_cc", "kitty-shm"]
 [dev-dependencies]
 env_logger.workspace = true
 k9.workspace = true
+tempfile.workspace = true
 
 [package.metadata.docs.rs]
 features = ["docs"]
