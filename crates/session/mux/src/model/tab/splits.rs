@@ -515,8 +515,36 @@ impl TabInner {
                 (pane, existing_pane)
             };
 
-            pane1.resize(split_info.first)?;
-            pane2.resize(split_info.second)?;
+            // The tree was taken out of the tab above: whichever way this
+            // goes it must be put back, or the tab is left without panes. If
+            // the second pane refuses, the first may already have its new,
+            // smaller size: give the existing pane back the size it had.
+            let cell = self.cell_dimensions();
+            let existing_size = TerminalSize {
+                rows: split_info.height(),
+                cols: split_info.width(),
+                pixel_width: cell.pixel_width * split_info.width(),
+                pixel_height: cell.pixel_height * split_info.height(),
+                dpi: cell.dpi,
+            };
+            let resized = pane1
+                .resize(split_info.first)
+                .and_then(|()| pane2.resize(split_info.second));
+            if let Err(err) = resized {
+                self.pane.replace(cursor.tree());
+                let existing = if request.target_is_second {
+                    &pane1
+                } else {
+                    &pane2
+                };
+                if let Err(restore) = existing.resize(existing_size) {
+                    log::warn!(
+                        "could not restore the size of pane {} after a failed split: {restore:#}",
+                        existing.pane_id()
+                    );
+                }
+                return Err(err);
+            }
 
             *cursor.leaf_mut().unwrap() = pane1;
 

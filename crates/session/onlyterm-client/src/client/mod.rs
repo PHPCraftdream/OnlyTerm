@@ -220,15 +220,8 @@ async fn client_thread_async(
                                 log::error!("process_unilateral: {:?}", e);
                                 e
                             })?;
-                    } else if let Some(promise) = promises.map.remove(&decoded.serial) {
-                        if promise.try_send(Ok(decoded.pdu)).is_err() {
-                            return Err(NotReconnectableError::ClientWasDestroyed.into());
-                        }
                     } else {
-                        let reason =
-                            format!("got serial {:?} without a corresponding promise", decoded);
-                        promises.fail_all(&reason);
-                        anyhow::bail!("{}", reason);
+                        deliver_reply(&mut promises, decoded)?;
                     }
                 }
                 Err(err) => {
@@ -243,6 +236,36 @@ async fn client_thread_async(
 
     // Run both tasks concurrently; first error terminates both
     smol::future::race(writer_fut, reader_fut).await
+}
+
+/// Hands the reply to the request that is waiting for it.
+///
+/// Whoever sent the request may have stopped waiting by now (a search that was
+/// cancelled, a window that was closed): that is one request given up, not the
+/// end of the connection, so a reply nobody wants any more is dropped. A reply
+/// with a serial that was never issued is a protocol error.
+fn deliver_reply(promises: &mut PromiseMap, decoded: DecodedPdu) -> anyhow::Result<()> {
+    let Some(promise) = promises.map.remove(&decoded.serial) else {
+        let reason = format!("got serial {:?} without a corresponding promise", decoded);
+        promises.fail_all(&reason);
+        anyhow::bail!("{}", reason);
+    };
+    match promise.try_send(Ok(decoded.pdu)) {
+        Ok(()) => {}
+        Err(smol::channel::TrySendError::Closed(_)) => {
+            log::debug!(
+                "dropping the reply to serial {}: the request was cancelled",
+                decoded.serial
+            );
+        }
+        Err(smol::channel::TrySendError::Full(_)) => {
+            log::warn!(
+                "dropping a second reply to serial {}: the first one is still waiting",
+                decoded.serial
+            );
+        }
+    }
+    Ok(())
 }
 
 struct PromiseMap {
@@ -662,5 +685,53 @@ mod tests {
         };
         let err = rx.try_recv().unwrap().unwrap_err();
         assert_eq!(err.to_string(), "Client was destroyed");
+    }
+
+    fn reply(serial: u64) -> DecodedPdu {
+        DecodedPdu {
+            serial,
+            pdu: Pdu::Pong(Pong {}),
+        }
+    }
+
+    /// Cancelling a request (its receiver is gone) used to end the whole
+    /// transport: the reply failed to deliver, which was taken for the client
+    /// being destroyed. The connection must go on and serve the next request.
+    #[test]
+    fn a_reply_to_a_cancelled_request_is_dropped_and_the_next_one_is_served() {
+        let mut promises = PromiseMap::new();
+
+        let (cancelled, cancelled_rx) = bounded::<anyhow::Result<Pdu>>(1);
+        promises.map.insert(1, cancelled);
+        drop(cancelled_rx);
+        assert!(deliver_reply(&mut promises, reply(1)).is_ok());
+        assert!(!promises.map.contains_key(&1));
+
+        let (next, next_rx) = bounded::<anyhow::Result<Pdu>>(1);
+        promises.map.insert(2, next);
+        assert!(deliver_reply(&mut promises, reply(2)).is_ok());
+        let pdu = next_rx.try_recv().unwrap().unwrap();
+        assert!(matches!(pdu, Pdu::Pong(_)));
+    }
+
+    #[test]
+    fn a_waiting_request_receives_its_reply() {
+        let mut promises = PromiseMap::new();
+        let (tx, rx) = bounded::<anyhow::Result<Pdu>>(1);
+        promises.map.insert(7, tx);
+        deliver_reply(&mut promises, reply(7)).unwrap();
+        assert!(matches!(rx.try_recv().unwrap().unwrap(), Pdu::Pong(_)));
+    }
+
+    #[test]
+    fn a_reply_with_an_unknown_serial_is_still_a_protocol_error() {
+        let mut promises = PromiseMap::new();
+        let (tx, rx) = bounded::<anyhow::Result<Pdu>>(1);
+        promises.map.insert(1, tx);
+
+        let err = deliver_reply(&mut promises, reply(99)).unwrap_err();
+        assert!(err.to_string().contains("without a corresponding promise"));
+        // The requests that were waiting are told, not left hanging.
+        assert!(rx.try_recv().unwrap().is_err());
     }
 }

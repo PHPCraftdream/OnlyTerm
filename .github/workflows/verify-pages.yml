@@ -15,6 +15,10 @@ jobs:
   build-docs:
     env:
       BUILD_REASON: "PR"
+      # ci/build-docs.sh asks the GitHub API for releases; without a token it
+      # falls back to an anonymous request, which the rate limit of the shared
+      # runner address refuses at times.
+      GH_TOKEN: ${{ github.token }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
