@@ -127,11 +127,19 @@ fn parse_event(line: &str, number: usize) -> anyhow::Result<Event> {
     serde_json::from_str(line).with_context(|| format!("parsing the event on line {number}"))
 }
 
+/// The longest offset an event may have, about 100 years. Past that the replay
+/// would wait for ever, and what an `Instant` can hold depends on the system.
+const MAX_OFFSET_SECONDS: f32 = 3.2e9;
+
 /// The moment of an event: its offset in seconds from `start`. The offset comes
 /// from the file: negative, not-a-number or huge values are errors, not panics.
 fn event_time(start: Instant, seconds: f32) -> anyhow::Result<Instant> {
     let offset = Duration::try_from_secs_f32(seconds)
         .map_err(|err| anyhow::anyhow!("invalid time offset {seconds}: {err}"))?;
+    anyhow::ensure!(
+        seconds <= MAX_OFFSET_SECONDS,
+        "time offset {seconds} is too large"
+    );
     start
         .checked_add(offset)
         .ok_or_else(|| anyhow::anyhow!("time offset {seconds} is too large"))
@@ -969,12 +977,13 @@ mod tests {
             start + Duration::from_millis(1500)
         );
         assert_eq!(event_time(start, 0.0).unwrap(), start);
+        assert!(event_time(start, 1e9).is_ok());
     }
 
     #[test]
     fn a_bad_time_offset_is_an_error_not_a_panic() {
         let start = Instant::now();
-        for bad in [-1.0, f32::NAN, f32::INFINITY, f32::MAX, 1e19] {
+        for bad in [-1.0, f32::NAN, f32::INFINITY, f32::MAX, 1e19, 1e10] {
             assert!(event_time(start, bad).is_err(), "{bad}");
         }
     }
