@@ -12,6 +12,20 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
+### v0.0.47-alpha — 2026-12-02
+
+#### Fixed
+
+* The caption band of a maximized window was also painted over the resize
+  padding that Windows keeps above the work area (8 pixels at 96 DPI), which
+  lies over a top-docked bar. A maximized window is now clipped so that the
+  padding stays unpainted. This is the likely cause of a white strip that
+  rarely showed above the title; it was not observed on a live window yet.
+
+#### Removed
+
+* Unused dependencies of the workspace crates and of the workspace itself.
+
 ### v0.0.46-alpha — 2026-11-28
 
 #### Fixed
