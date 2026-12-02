@@ -61,7 +61,7 @@ pub fn save_to_downloads(orig_name: Option<String>, data: &[u8]) -> anyhow::Resu
     file.write_all(data)
         .with_context(|| format!("writing {} of data to {}", data.len(), name.display()))?;
 
-    let url = format!("file://{}", name.display());
+    let url = file_url(&name);
     onlyterm_toast_notification::persistent_toast_notification_with_click_to_open_url(
         "Download completed",
         &format!("Downloaded {}", name.display()),
@@ -71,4 +71,37 @@ pub fn save_to_downloads(orig_name: Option<String>, data: &[u8]) -> anyhow::Resu
     log::info!("Downloaded {}", name.display());
 
     Ok(())
+}
+
+/// The `file:` URL of a path, with what a URL cannot hold left out as `%xx`
+/// (spaces, `#`, `?`, `%`). A path that is not absolute has no such URL.
+fn file_url(path: &std::path::Path) -> String {
+    url::Url::from_file_path(path)
+        .map(String::from)
+        .unwrap_or_else(|()| format!("file://{}", path.display()))
+}
+
+#[cfg(test)]
+mod file_url_tests {
+    use super::file_url;
+
+    #[test]
+    fn what_a_url_cannot_hold_is_escaped() {
+        let path = std::env::temp_dir().join("a b#c%d?e.txt");
+        let url = file_url(&path);
+        assert!(url.starts_with("file:///"), "{url}");
+        assert!(url.ends_with("/a%20b%23c%25d%3Fe.txt"), "{url}");
+    }
+
+    #[test]
+    fn an_ordinary_name_is_left_as_it_is() {
+        let url = file_url(&std::env::temp_dir().join("report.pdf"));
+        assert!(url.ends_with("/report.pdf"), "{url}");
+    }
+
+    #[test]
+    fn a_relative_path_is_not_lost() {
+        let url = file_url(std::path::Path::new("report.pdf"));
+        assert!(url.ends_with("report.pdf"), "{url}");
+    }
 }

@@ -272,8 +272,6 @@ fn compute_matches(selection: &str, aliases: &[Alias], group: CharSelectGroup) -
             .par_iter()
             .enumerate()
             .filter_map(|(row_idx, entry)| {
-                let glyph = entry.glyph();
-
                 let alias_result = matcher_score(&pattern, &entry.name)
                     .map(|score| MatchResult::new(row_idx, score, selection, aliases));
 
@@ -281,13 +279,10 @@ fn compute_matches(selection: &str, aliases: &[Alias], group: CharSelectGroup) -
                     Some(sel) => {
                         let codepoints = entry.codepoints();
                         if codepoints == *sel {
-                            Some((
-                                glyph,
-                                MatchResult {
-                                    row_idx,
-                                    score: u32::MAX,
-                                },
-                            ))
+                            Some(MatchResult {
+                                row_idx,
+                                score: u32::MAX,
+                            })
                         } else {
                             let number_result = matcher_score(&pattern, &codepoints)
                                 .map(|score| MatchResult::new(row_idx, score, selection, aliases));
@@ -296,21 +291,20 @@ fn compute_matches(selection: &str, aliases: &[Alias], group: CharSelectGroup) -
                                 (
                                     Some(MatchResult { score: a, .. }),
                                     Some(MatchResult { score: b, .. }),
-                                ) => Some((
-                                    glyph,
-                                    MatchResult {
-                                        row_idx,
-                                        score: a.max(b),
-                                    },
-                                )),
-                                (Some(a), None) | (None, Some(a)) => Some((glyph, a)),
+                                ) => Some(MatchResult {
+                                    row_idx,
+                                    score: a.max(b),
+                                }),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
                                 (None, None) => None,
                             }
                         }
                     }
-                    None => alias_result.map(|a| (glyph, a)),
+                    None => alias_result,
                 }
             })
+            // The text of the glyph is only built for what matched.
+            .map(|result| (aliases[result.row_idx].glyph(), result))
             .collect();
 
         let mut matches = HashMap::<String, MatchResult>::new();

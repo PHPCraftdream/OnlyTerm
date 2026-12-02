@@ -70,7 +70,35 @@ impl Ord for ReleaseVersion {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(mine), Some(theirs)) => mine.cmp(theirs),
+            (Some(mine), Some(theirs)) => compare_pre_release(mine, theirs),
+        }
+    }
+}
+
+/// The precedence of two pre-release texts, as SemVer 2.0 says: they are
+/// compared identifier by identifier (split at `.`); numbers as numbers, below
+/// any text; texts as text; and the one with fewer identifiers is the lower
+/// when all the ones it has are equal. So `rc.2` is lower than `rc.10`.
+fn compare_pre_release(left: &str, right: &str) -> Ordering {
+    let mut left = left.split('.');
+    let mut right = right.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(mine), Some(theirs)) => {
+                let numbers = (mine.parse::<u64>(), theirs.parse::<u64>());
+                let ordering = match numbers {
+                    (Ok(mine), Ok(theirs)) => mine.cmp(&theirs),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => mine.cmp(theirs),
+                };
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
         }
     }
 }
@@ -185,5 +213,53 @@ mod tests {
         assert_eq!(newest, Some("v0.0.100-alpha"));
         assert_eq!(newest_by_tag(["nightly", "latest"], |tag| *tag), None);
         assert_eq!(newest_by_tag(Vec::<&str>::new(), |tag| *tag), None);
+    }
+}
+
+#[cfg(test)]
+mod pre_release_order_tests {
+    use super::*;
+
+    fn lower(a: &str, b: &str) {
+        let (a, b) = (
+            ReleaseVersion::parse(a).unwrap(),
+            ReleaseVersion::parse(b).unwrap(),
+        );
+        assert!(a < b, "{a:?} should be lower than {b:?}");
+        assert!(b > a);
+    }
+
+    #[test]
+    fn numbers_in_a_pre_release_are_compared_as_numbers() {
+        lower("1.0.0-rc.2", "1.0.0-rc.10");
+        lower("1.0.0-beta.2", "1.0.0-beta.11");
+    }
+
+    #[test]
+    fn the_order_of_the_semver_spec_holds() {
+        let chain = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for pair in chain.windows(2) {
+            lower(pair[0], pair[1]);
+        }
+    }
+
+    #[test]
+    fn a_number_is_lower_than_text() {
+        lower("1.0.0-1", "1.0.0-alpha");
+    }
+
+    #[test]
+    fn the_newest_by_tag_takes_rc_ten_over_rc_two() {
+        let tags = ["v1.0.0-rc.2", "v1.0.0-rc.10", "v1.0.0-rc.9"];
+        assert_eq!(newest_by_tag(tags, |t| *t), Some("v1.0.0-rc.10"));
     }
 }
