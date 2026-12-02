@@ -245,28 +245,28 @@ pub trait BitmapImage {
             .unwrap_or_else(|| Rect::from_size(Size::new(im_width as isize, im_height as isize)));
 
         // The part of the source that exists, and where it goes.
-        let Some(src) = src_rect.intersection(&Rect::from_size(Size::new(
-            im_width as isize,
-            im_height as isize,
-        ))) else {
+        let Some(src) = overlap(
+            &src_rect,
+            &Rect::from_size(Size::new(im_width as isize, im_height as isize)),
+        ) else {
             return;
         };
         let dest = Rect::new(
             Point::new(
                 dest_top_left
                     .x
-                    .saturating_add(src.origin.x - src_rect.origin.x),
+                    .saturating_add(src.origin.x.saturating_sub(src_rect.origin.x)),
                 dest_top_left
                     .y
-                    .saturating_add(src.origin.y - src_rect.origin.y),
+                    .saturating_add(src.origin.y.saturating_sub(src_rect.origin.y)),
             ),
             src.size,
         );
         // The part of that which is inside this image.
-        let Some(visible) = dest.intersection(&Rect::from_size(Size::new(
-            dim_width as isize,
-            dim_height as isize,
-        ))) else {
+        let Some(visible) = overlap(
+            &dest,
+            &Rect::from_size(Size::new(dim_width as isize, dim_height as isize)),
+        ) else {
             return;
         };
         let src_x = (src.origin.x + (visible.origin.x - dest.origin.x)) as usize;
@@ -281,6 +281,31 @@ pub trait BitmapImage {
                 .copy_from_slice(src_pixels);
         }
     }
+}
+
+/// Where two rectangles cover the same pixels, if they do. Unlike
+/// `Rect::intersection` it does not overflow for a rectangle that is far out,
+/// which `draw_image` takes from its caller as it is.
+fn overlap(a: &Rect, b: &Rect) -> Option<Rect> {
+    let left = a.origin.x.max(b.origin.x);
+    let top = a.origin.y.max(b.origin.y);
+    let right = a
+        .origin
+        .x
+        .saturating_add(a.size.width)
+        .min(b.origin.x.saturating_add(b.size.width));
+    let bottom = a
+        .origin
+        .y
+        .saturating_add(a.size.height)
+        .min(b.origin.y.saturating_add(b.size.height));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(Rect::new(
+        Point::new(left, top),
+        Size::new(right.saturating_sub(left), bottom.saturating_sub(top)),
+    ))
 }
 
 /// A bitmap in big endian bgra32 color format, with storage
@@ -714,11 +739,44 @@ mod tests {
             (Point::new(0, 0), Some(rect(0, 0, 0, 0))),
             (Point::new(isize::MAX, isize::MAX), None),
             (Point::new(isize::MIN, isize::MIN), None),
+            (Point::new(0, 0), Some(rect(isize::MAX, isize::MAX, 2, 2))),
+            (Point::new(0, 0), Some(rect(isize::MIN, isize::MIN, 2, 2))),
+            (
+                Point::new(0, 0),
+                Some(rect(isize::MIN, isize::MIN, isize::MAX, isize::MAX)),
+            ),
         ] {
             let mut dest = Image::new(3, 3);
             dest.draw_image(at, from, &src);
             assert!(dest.pixels().iter().all(|p| *p == 0), "{at:?} {from:?}");
         }
+    }
+
+    #[test]
+    fn a_source_rectangle_of_enormous_size_is_cut_to_the_source() {
+        let src = numbered(2, 2);
+        let mut dest = Image::new(3, 3);
+        dest.draw_image(
+            Point::new(0, 0),
+            Some(rect(-1, -1, isize::MAX, isize::MAX)),
+            &src,
+        );
+        // The source starts one pixel in from the corner of the rectangle.
+        assert_eq!(*dest.pixel(1, 1), *src.pixel(0, 0));
+        assert_eq!(*dest.pixel(2, 2), *src.pixel(1, 1));
+        assert_eq!(*dest.pixel(0, 0), 0);
+    }
+
+    #[test]
+    fn overlap_is_empty_for_touching_rectangles_and_does_not_overflow() {
+        assert_eq!(overlap(&rect(0, 0, 2, 2), &rect(2, 0, 2, 2)), None);
+        assert_eq!(overlap(&rect(0, 0, 2, 2), &rect(0, 2, 2, 2)), None);
+        assert_eq!(
+            overlap(&rect(0, 0, 3, 3), &rect(1, 1, 5, 5)),
+            Some(rect(1, 1, 2, 2))
+        );
+        assert_eq!(overlap(&rect(isize::MAX, 0, 5, 5), &rect(0, 0, 3, 3)), None);
+        assert_eq!(overlap(&rect(isize::MIN, 0, 5, 5), &rect(0, 0, 3, 3)), None);
     }
 
     #[test]
