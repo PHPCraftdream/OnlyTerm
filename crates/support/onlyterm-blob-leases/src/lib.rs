@@ -11,3 +11,6 @@ pub use ids::{ContentId, LeaseId};
 pub use lease::*;
 pub use manager::*;
 pub use storage::*;
+
+#[cfg(all(test, feature = "simple_tempdir"))]
+mod lease_tests;
