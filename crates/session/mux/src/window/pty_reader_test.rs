@@ -366,3 +366,53 @@ fn parser_thread_terminates_when_reader_disconnects() {
     let text = reconstruct_printed_text(&pane.flattened_actions());
     assert_eq!(text, "plain text");
 }
+
+/// A new synchronized update gets its own deadline, and one that is set again
+/// while it is open keeps the one it has. This looks at the deadline in the
+/// state instead of waiting for it to pass: a test that sleeps past one
+/// deadline and short of another depends on how late the machine runs, in
+/// both directions.
+#[test]
+fn a_new_update_gets_a_fresh_deadline_and_a_repeated_set_keeps_its_own() {
+    let _globals = lock_test_globals();
+    init_schedulers_once();
+
+    let pane = Arc::new(RecordingPane::new());
+    let weak: Weak<dyn Pane> = Arc::downgrade(&(pane.clone() as Arc<dyn Pane>));
+    let dead = Arc::new(AtomicBool::new(false));
+    let mut parser = termwiz::escape::parser::Parser::new();
+    let mut state = ParseState {
+        hold: false,
+        hold_deadline: None,
+        hold_timeout: Duration::from_secs(2),
+        actions: vec![],
+        action_size: 0,
+    };
+    const BSU: &[u8] = b"\x1b[?2026h";
+    const ESU: &[u8] = b"\x1b[?2026l";
+
+    process_chunk(&weak, &dead, &mut state, &mut parser, BSU);
+    assert!(state.hold);
+    let first = state.hold_deadline.expect("a held update has a deadline");
+
+    // Set again while open: the same update, with the same deadline.
+    std::thread::sleep(Duration::from_millis(20));
+    process_chunk(&weak, &dead, &mut state, &mut parser, BSU);
+    assert_eq!(state.hold_deadline, Some(first));
+
+    // Closed, and another opened: not the old deadline.
+    std::thread::sleep(Duration::from_millis(20));
+    let mut closed_and_opened = ESU.to_vec();
+    closed_and_opened.extend_from_slice(BSU);
+    process_chunk(&weak, &dead, &mut state, &mut parser, &closed_and_opened);
+    let second = state.hold_deadline.expect("the new update has a deadline");
+    assert!(
+        second >= first + Duration::from_millis(40),
+        "the second update inherited the deadline of the first"
+    );
+
+    // Closed: no deadline at all.
+    process_chunk(&weak, &dead, &mut state, &mut parser, ESU);
+    assert!(!state.hold);
+    assert_eq!(state.hold_deadline, None);
+}

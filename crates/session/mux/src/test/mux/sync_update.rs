@@ -64,53 +64,6 @@ fn repeating_the_set_sequence_does_not_leak_the_held_frame() {
 }
 
 #[test]
-fn a_new_update_gets_a_fresh_deadline() {
-    let _guard = TEST_LOCK.lock();
-    let (mut tx, pane, parser) = start_parser(2_000);
-
-    let da1 = Action::CSI(CSI::Device(Box::new(
-        Device::RequestPrimaryDeviceAttributes,
-    )));
-    let da1_count = |pane: &RecordingPane, want: usize| {
-        let da1 = da1.clone();
-        let actions = pane.flattened_actions();
-        actions.iter().filter(|action| **action == da1).count() >= want
-    };
-
-    tx.write_all(BSU).unwrap();
-    tx.write_all(b"first frame").unwrap();
-    tx.write_all(DA1_QUERY).unwrap();
-    assert!(wait_for(|| da1_count(&pane, 1), Duration::from_secs(5)));
-    tx.write_all(DA1_QUERY).unwrap();
-    assert!(wait_for(|| da1_count(&pane, 2), Duration::from_secs(5)));
-    thread::sleep(Duration::from_millis(1_500));
-
-    let mut esu_bsu = ESU.to_vec();
-    esu_bsu.extend_from_slice(BSU);
-    esu_bsu.extend_from_slice(b"second frame");
-    esu_bsu.extend_from_slice(DA1_QUERY);
-    tx.write_all(&esu_bsu).unwrap();
-    assert!(wait_for(
-        || contains_print(&pane.flattened_actions(), "first frame") && da1_count(&pane, 3),
-        Duration::from_secs(5)
-    ));
-
-    thread::sleep(Duration::from_millis(1_000));
-    assert!(
-        !contains_print(&pane.flattened_actions(), "second frame"),
-        "the second update inherited the first update's deadline"
-    );
-
-    tx.write_all(ESU).unwrap();
-    assert!(wait_for(
-        || contains_print(&pane.flattened_actions(), "second frame"),
-        Duration::from_secs(5)
-    ));
-
-    stop_parser(tx, parser);
-}
-
-#[test]
 fn queries_pass_through_a_synchronized_update() {
     let _guard = TEST_LOCK.lock();
     let (mut tx, pane, parser) = start_parser(60_000);

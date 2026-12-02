@@ -41,14 +41,23 @@ fn cli_help_does_not_crash() {
 
 #[test]
 fn cli_list_does_not_crash_without_server() {
-    // `--no-auto-start` keeps this hermetic: it avoids spawning a real mux
-    // server process, so the client's connection attempt is expected to
-    // fail. What we're checking is *how* it fails: a clean, non-zero exit
-    // with an error message is fine; an abnormal process termination (as
-    // caused by a stack overflow) is the regression this test guards
-    // against.
+    // The endpoint is one that nothing serves: a socket path of our own that
+    // does not exist. Without it the CLI would look for the default endpoint,
+    // which is the mux server or the GUI of whoever runs the test, and the
+    // call could succeed. `--no-auto-start` keeps it from starting a server.
+    let socket = std::env::temp_dir().join(format!(
+        "onlyterm-cli-test-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    assert!(!socket.exists(), "the test endpoint is already there");
+
     let output = Command::new(onlyterm_exe())
         .args(["cli", "--no-auto-start", "list"])
+        .env("ONLYTERM_UNIX_SOCKET", &socket)
         .output()
         .expect("failed to run onlyterm cli --no-auto-start list");
 
@@ -59,22 +68,20 @@ fn cli_list_does_not_crash_without_server() {
         stderr
     );
 
-    #[cfg(windows)]
-    {
-        // On Windows a stack overflow terminates the process via
-        // `__fastfail`/an unhandled exception, which shows up as a status
-        // code without the normal "process exited with success/failure"
-        // shape that `ExitStatus::code()` returns for a graceful exit.
-        // Rust's std reports it as no exit code being available in some
-        // configurations, or a very distinctive NTSTATUS-derived code
-        // (commonly 0xC00000FD, STATUS_STACK_OVERFLOW). Ensure we didn't
-        // hit that.
-        const STATUS_STACK_OVERFLOW: i32 = 0xC00000FDu32 as i32;
-        assert_ne!(
-            output.status.code(),
-            Some(STATUS_STACK_OVERFLOW),
-            "onlyterm cli list crashed with STATUS_STACK_OVERFLOW: {:?}",
-            output.status
-        );
-    }
+    // A failed connection is an ordinary error that ends the process with
+    // status 1. Any other status is a crash or an abort (on Windows a stack
+    // overflow ends the process with an NTSTATUS such as 0xC00000FD), and
+    // zero would mean that something answered.
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected the ordinary failure to connect, got {:?}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        stderr
+    );
+    assert!(
+        !socket.exists(),
+        "something created the endpoint that nothing was to serve"
+    );
 }
