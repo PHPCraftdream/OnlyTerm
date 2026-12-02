@@ -7,7 +7,9 @@ use crate::localpane::LocalPane;
 use crate::pane::{alloc_pane_id, PaneId};
 use crate::tab::{NotifyMux, SplitDirection, SplitRequest, SplitSize, Tab, TabId};
 use crate::tmux::pty::{TmuxChild, TmuxPty};
-use crate::tmux::{AttachState, TmuxDomain, TmuxDomainState, TmuxRemotePane, TmuxTab};
+use crate::tmux::{
+    release_remote_pane, AttachState, TmuxDomain, TmuxDomainState, TmuxRemotePane, TmuxTab,
+};
 use crate::{Mux, MuxNotification, Pane};
 use anyhow::Context;
 use onlyterm_term::TerminalSize;
@@ -15,6 +17,7 @@ use parking_lot::{Condvar, Mutex};
 use portable_pty::MasterPty;
 use std::collections::HashSet;
 use std::io::Write as _;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use termwiz::escape::csi::{Cursor, DecPrivateMode, DecPrivateModeCode, Mode, CSI};
 use termwiz::escape::{Action, OneBased};
@@ -73,7 +76,7 @@ impl TmuxDomainState {
         Ok(())
     }
 
-    pub(super) fn remove_detached_pane(
+    pub(crate) fn remove_detached_pane(
         &self,
         window_id: TmuxWindowId,
         new_set: &HashSet<TmuxPaneId>,
@@ -89,13 +92,17 @@ impl TmuxDomainState {
 
         let mux = Mux::get();
         for p in to_remove {
-            let pane_map = self.remote_panes.lock();
-            let Some(pane) = pane_map.get(&p) else {
+            // The pane is taken out of the map as well, and whoever waits for
+            // its process is let go: this is where a pane of a live session
+            // is closed.
+            let removed = self.remote_panes.lock().remove(&p);
+            panes.remove(&p);
+            let Some(pane) = removed else {
                 continue;
             };
             let local_pane_id = pane.lock().local_pane_id;
             mux.remove_pane(local_pane_id);
-            panes.remove(&p);
+            release_remote_pane(&pane);
         }
 
         if panes.is_empty() {
@@ -115,9 +122,18 @@ impl TmuxDomainState {
             }
         };
 
+        let tab_id = tab.tab_id;
+        let panes: Vec<TmuxPaneId> = tab.panes.iter().copied().collect();
         let mux = Mux::get();
-        mux.remove_tab(tab.tab_id);
+        mux.remove_tab(tab_id);
         gui_tabs.remove(&window_id);
+        // The panes of the window are gone with it.
+        for pane_id in panes {
+            let removed = self.remote_panes.lock().remove(&pane_id);
+            if let Some(pane) = removed {
+                release_remote_pane(&pane);
+            }
+        }
 
         Ok(())
     }
@@ -546,10 +562,26 @@ impl TmuxDomainState {
         Ok(())
     }
 
+    /// Subscribes the domain to the mux notifications it cares about, once:
+    /// every change of session calls this, and a subscription is for good.
     pub fn subscribe_notification(&self) {
+        if self.subscribed.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let mux = Mux::get();
         let domain_id = self.domain_id;
         mux.subscribe(move |n| {
+            // What the domain does not care about starts no task, and the
+            // subscription ends with the domain.
+            if !wants_notification(&n) {
+                return true;
+            }
+            if Mux::try_get()
+                .and_then(|mux| mux.get_domain(domain_id))
+                .is_none()
+            {
+                return false;
+            }
             onlyterm_promise::spawn::spawn_into_main_thread(async move {
                 let mux = Mux::get();
                 let domain = match mux.get_domain(domain_id) {
@@ -613,4 +645,12 @@ impl TmuxDomainState {
             true
         });
     }
+}
+
+/// The notifications the tmux domain acts on.
+pub(crate) fn wants_notification(notification: &MuxNotification) -> bool {
+    matches!(
+        notification,
+        MuxNotification::PaneFocused(_) | MuxNotification::WindowInvalidated(_)
+    )
 }
