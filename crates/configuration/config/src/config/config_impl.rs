@@ -815,14 +815,20 @@ impl Config {
         let mut cmd = match prog {
             Some(args) => {
                 let mut args = args.iter();
-                let mut cmd = CommandBuilder::new(args.next().expect("executable name"));
+                let exe = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("the program to run is empty: no executable"))?;
+                let mut cmd = CommandBuilder::new(exe);
                 cmd.args(args);
                 cmd
             }
             None => {
                 if let Some(prog) = default_prog {
                     let mut args = prog.iter();
-                    let mut cmd = CommandBuilder::new(args.next().expect("executable name"));
+                    let exe = args.next().ok_or_else(|| {
+                        anyhow::anyhow!("default_prog is empty: it needs an executable")
+                    })?;
+                    let mut cmd = CommandBuilder::new(exe);
                     cmd.args(args);
                     cmd
                 } else {
@@ -952,4 +958,35 @@ fn default_colors() -> Option<Palette> {
         }),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod build_prog_tests {
+    use super::*;
+
+    #[test]
+    fn a_program_without_an_executable_is_an_error_not_a_panic() {
+        let config = Config::default_config();
+
+        let err = config.build_prog(Some(vec![]), None, None).unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+
+        let empty_default = vec![];
+        let err = config
+            .build_prog(None, Some(&empty_default), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("default_prog"), "{err}");
+    }
+
+    #[test]
+    fn a_program_with_an_executable_is_built() {
+        let config = Config::default_config();
+        let default_prog = vec!["tool".to_string(), "--flag".to_string()];
+
+        let cmd = config.build_prog(None, Some(&default_prog), None).unwrap();
+
+        let argv = cmd.get_argv();
+        assert_eq!(argv[0], "tool");
+        assert_eq!(argv[1], "--flag");
+    }
 }

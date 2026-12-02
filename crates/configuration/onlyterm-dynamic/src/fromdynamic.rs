@@ -70,7 +70,10 @@ impl FromDynamic for ordered_float::NotNan<f64> {
 impl FromDynamic for std::time::Duration {
     fn from_dynamic(value: &Value, options: FromDynamicOptions) -> Result<Self, Error> {
         let f = f64::from_dynamic(value, options)?;
-        Ok(std::time::Duration::from_secs_f64(f))
+        // Not every number is a duration: a negative one, NaN or one that is too
+        // large is an error of the configuration, not a panic.
+        std::time::Duration::try_from_secs_f64(f)
+            .map_err(|err| Error::Message(format!("{f} is not a duration: {err}")))
     }
 }
 

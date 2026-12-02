@@ -82,7 +82,8 @@ impl ColorEase {
                 {
                     1
                 } else {
-                    onlyterm_config::configuration().animation_fps as u64
+                    // 0 would divide by zero below.
+                    (onlyterm_config::configuration().animation_fps as u64).max(1)
                 };
                 let next = match fps {
                     1 if elapsed < self.in_duration => {
@@ -90,7 +91,7 @@ impl ColorEase {
                     }
                     1 => start + Duration::from_secs_f32(self.in_duration + self.out_duration),
                     _ => {
-                        let frame_interval = 1000 / fps as u64;
+                        let frame_interval = frame_interval_ms(fps);
                         let elapsed = (elapsed * 1000.).ceil() as u64;
                         let remain = elapsed % frame_interval;
                         if remain != 0
@@ -110,5 +111,33 @@ impl ColorEase {
                 None
             }
         }
+    }
+}
+
+/// The time between two frames of an animation drawn at `fps` frames a second:
+/// never 0 ms, and a frame rate of 0 is taken as 1 rather than divided by.
+fn frame_interval_ms(fps: u64) -> u64 {
+    (1000 / fps.max(1)).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_rate_of_zero_is_not_divided_by() {
+        assert_eq!(frame_interval_ms(0), 1000);
+    }
+
+    #[test]
+    fn the_interval_is_a_second_over_the_rate_and_never_zero() {
+        assert_eq!(frame_interval_ms(1), 1000);
+        assert_eq!(frame_interval_ms(10), 100);
+        assert_eq!(frame_interval_ms(60), 16);
+        assert_eq!(frame_interval_ms(1000), 1);
+        // Faster than a millisecond a frame cannot be drawn: it is 1 ms, not 0
+        // (a remainder by 0 would panic).
+        assert_eq!(frame_interval_ms(5000), 1);
+        assert_eq!(frame_interval_ms(u64::MAX), 1);
     }
 }
