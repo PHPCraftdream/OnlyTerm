@@ -302,3 +302,63 @@ pub fn native_pty_system() -> Box<dyn PtySystem + Send> {
 
 #[cfg(windows)]
 pub type NativePtySystem = win::conpty::ConPtySystem;
+
+#[cfg(test)]
+mod master_pty_tests {
+    use super::*;
+
+    struct PlainMaster;
+
+    impl MasterPty for PlainMaster {
+        fn resize(&self, _size: PtySize) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_size(&self) -> Result<PtySize, Error> {
+            Ok(PtySize::default())
+        }
+        fn try_clone_reader(&self) -> Result<Box<dyn std::io::Read + Send>, Error> {
+            Ok(Box::new(std::io::empty()))
+        }
+        fn take_writer(&self) -> Result<Box<dyn std::io::Write + Send>, Error> {
+            Ok(Box::new(std::io::sink()))
+        }
+    }
+
+    struct DeviceMaster;
+
+    impl MasterPty for DeviceMaster {
+        fn resize(&self, _size: PtySize) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_size(&self) -> Result<PtySize, Error> {
+            Ok(PtySize::default())
+        }
+        fn try_clone_reader(&self) -> Result<Box<dyn std::io::Read + Send>, Error> {
+            Ok(Box::new(std::io::empty()))
+        }
+        fn take_writer(&self) -> Result<Box<dyn std::io::Write + Send>, Error> {
+            Ok(Box::new(std::io::sink()))
+        }
+        fn interrupts_on_close(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn closing_a_pty_interrupts_its_process_unless_the_pty_says_it_has_none() {
+        // The default is what every pty with a process behind it wants.
+        assert!(PlainMaster.interrupts_on_close());
+        assert!(!DeviceMaster.interrupts_on_close());
+    }
+
+    #[test]
+    fn the_answer_is_the_same_through_a_trait_object() {
+        let masters: Vec<(Box<dyn MasterPty + Send>, bool)> = vec![
+            (Box::new(PlainMaster), true),
+            (Box::new(DeviceMaster), false),
+        ];
+        for (master, interrupts) in masters {
+            assert_eq!(master.interrupts_on_close(), interrupts);
+        }
+    }
+}

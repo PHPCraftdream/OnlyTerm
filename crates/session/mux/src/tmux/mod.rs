@@ -26,6 +26,69 @@ const MAX_BACKLOG_BYTES: usize = 1024 * 1024;
 pub mod commands;
 pub(crate) mod pty;
 
+/// What the log says about a tmux event: its kind, ids and sizes, never the
+/// text that it carries (what a pane prints, what a command answered, a
+/// message, a buffer, a name). Every variant is listed, so that a new one has
+/// to be decided on here.
+fn describe_event(event: &Event) -> String {
+    match event {
+        Event::Begin { number, .. } => format!("Begin({number})"),
+        Event::End { number, .. } => format!("End({number})"),
+        Event::Error { number, .. } => format!("Error({number})"),
+        Event::Guarded(guarded) => format!(
+            "Guarded(number={}, error={}, {} bytes)",
+            guarded.number,
+            guarded.error,
+            guarded.output.len()
+        ),
+        Event::ClientDetached { .. } => "ClientDetached".to_string(),
+        Event::ClientSessionChanged { session, .. } => {
+            format!("ClientSessionChanged(session={session})")
+        }
+        Event::ConfigError { error } => format!("ConfigError({} bytes)", error.len()),
+        Event::Continue { pane } => format!("Continue(pane={pane})"),
+        Event::ExtendedOutput { pane, text } => {
+            format!("ExtendedOutput(pane={pane}, {} bytes)", text.len())
+        }
+        Event::Exit { .. } => "Exit".to_string(),
+        Event::LayoutChange { window, .. } => format!("LayoutChange(window={window})"),
+        Event::Message { message } => format!("Message({} bytes)", message.len()),
+        Event::Output { pane, text } => format!("Output(pane={pane}, {} bytes)", text.len()),
+        Event::PaneModeChanged { pane } => format!("PaneModeChanged(pane={pane})"),
+        Event::PasteBufferChanged { .. } => "PasteBufferChanged".to_string(),
+        Event::PasteBufferDeleted { .. } => "PasteBufferDeleted".to_string(),
+        Event::Pause { pane } => format!("Pause(pane={pane})"),
+        Event::SessionChanged { session, .. } => format!("SessionChanged(session={session})"),
+        Event::SessionRenamed { .. } => "SessionRenamed".to_string(),
+        Event::SessionsChanged => "SessionsChanged".to_string(),
+        Event::SessionWindowChanged { session, window } => {
+            format!("SessionWindowChanged(session={session}, window={window})")
+        }
+        Event::SubscriptionChanged => "SubscriptionChanged".to_string(),
+        Event::UnlinkedWindowAdd { window } => format!("UnlinkedWindowAdd(window={window})"),
+        Event::UnlinkedWindowClose { window } => format!("UnlinkedWindowClose(window={window})"),
+        Event::UnlinkedWindowRenamed { window } => {
+            format!("UnlinkedWindowRenamed(window={window})")
+        }
+        Event::WindowAdd { window } => format!("WindowAdd(window={window})"),
+        Event::WindowClose { window } => format!("WindowClose(window={window})"),
+        Event::WindowPaneChanged { window, pane } => {
+            format!("WindowPaneChanged(window={window}, pane={pane})")
+        }
+        Event::WindowRenamed { window, .. } => format!("WindowRenamed(window={window})"),
+    }
+}
+
+/// What the log says about a command that is sent to tmux: its name and size.
+/// The arguments of `send-keys` are the keys that the user pressed.
+fn describe_command(command: &str) -> String {
+    format!(
+        "{} ({} bytes)",
+        command.split_whitespace().next().unwrap_or(""),
+        command.len()
+    )
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -109,7 +172,7 @@ impl TmuxDomainState {
     pub fn advance(&self, events: &[Event]) {
         for event in events.iter() {
             let state = *self.state.lock();
-            log::debug!("tmux: {:?} in state {:?}", event, state);
+            log::debug!("tmux: {} in state {:?}", describe_event(event), state);
             match event {
                 // Tmux generic events
                 Event::Guarded(response) => match state {
@@ -259,7 +322,7 @@ impl TmuxDomainState {
         let Some(cmd) = self.prepare_next_command(|first| first.get_command(domain_id)) else {
             return;
         };
-        log::debug!("sending cmd {:?}", cmd);
+        log::debug!("sending {}", describe_command(&cmd));
         let mux = Mux::get();
         if let Some(pane) = mux.get_pane(self.pane_id) {
             let mut writer = pane.writer();
@@ -525,5 +588,96 @@ impl Domain for TmuxDomain {
 
     fn state(&self) -> DomainState {
         DomainState::Attached
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    use crate::tmux::commands::{SendKeys, TmuxCommand};
+    use termwiz::tmux_cc::Guarded;
+
+    const SECRET: &str = "hunter2-password";
+
+    #[test]
+    fn what_a_pane_printed_or_a_command_answered_is_not_logged() {
+        let events = [
+            Event::Output {
+                pane: 3,
+                text: SECRET.as_bytes().to_vec(),
+            },
+            Event::ExtendedOutput {
+                pane: 3,
+                text: SECRET.as_bytes().to_vec(),
+            },
+            Event::Guarded(Guarded {
+                error: false,
+                timestamp: 1,
+                number: 7,
+                flags: 0,
+                output: SECRET.to_string(),
+            }),
+            Event::Message {
+                message: SECRET.to_string(),
+            },
+            Event::ConfigError {
+                error: SECRET.to_string(),
+            },
+            Event::PasteBufferChanged {
+                buffer: SECRET.to_string(),
+            },
+            Event::SessionRenamed {
+                name: SECRET.to_string(),
+            },
+            Event::WindowRenamed {
+                window: 2,
+                name: SECRET.to_string(),
+            },
+            Event::SessionChanged {
+                session: 1,
+                name: SECRET.to_string(),
+            },
+            Event::LayoutChange {
+                window: 2,
+                layout: SECRET.to_string(),
+                visible_layout: Some(SECRET.to_string()),
+                raw_flags: Some(SECRET.to_string()),
+            },
+        ];
+        for event in &events {
+            let text = describe_event(event);
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_kind_and_the_size_are_still_logged() {
+        assert_eq!(
+            describe_event(&Event::Output {
+                pane: 3,
+                text: vec![0; 5]
+            }),
+            "Output(pane=3, 5 bytes)"
+        );
+        assert_eq!(
+            describe_event(&Event::WindowAdd { window: 9 }),
+            "WindowAdd(window=9)"
+        );
+    }
+
+    #[test]
+    fn the_keys_that_are_sent_are_not_logged() {
+        let command = SendKeys {
+            pane: 4,
+            keys: SECRET.as_bytes().to_vec(),
+        }
+        .get_command(1);
+        // The command does carry the keys, in hex...
+        assert!(command.contains("0x68"));
+
+        // ...and the log does not.
+        let text = describe_command(&command);
+        assert!(text.starts_with("send-keys ("), "{text}");
+        assert!(!text.contains("0x"), "{text}");
     }
 }

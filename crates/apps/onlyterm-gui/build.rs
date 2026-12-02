@@ -242,4 +242,3 @@ fn needs_copy(src: &std::path::Path, dest: &std::path::Path) -> bool {
         _ => true,
     }
 }
-

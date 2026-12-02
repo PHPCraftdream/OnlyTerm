@@ -255,6 +255,46 @@ mod describe_event_tests {
     }
 
     #[test]
+    fn a_key_that_was_pressed_is_not_logged() {
+        use ::window::{
+            Handled, KeyCode, KeyEvent, KeyboardLedStatus, Modifiers, PhysKeyCode, RawKeyEvent,
+        };
+        let key = KeyEvent {
+            key: KeyCode::Char('Ж'),
+            modifiers: Modifiers::CTRL,
+            leds: KeyboardLedStatus::default(),
+            repeat_count: 1,
+            key_is_down: true,
+            raw: None,
+            #[cfg(windows)]
+            win32_uni_char: Some('Ж'),
+        };
+        let raw = RawKeyEvent {
+            key: KeyCode::Char('Ж'),
+            modifiers: Modifiers::CTRL,
+            leds: KeyboardLedStatus::default(),
+            phys_code: Some(PhysKeyCode::A),
+            raw_code: 0x1E,
+            #[cfg(windows)]
+            scan_code: 0x1E,
+            repeat_count: 1,
+            key_is_down: true,
+            handled: Handled::new(),
+        };
+
+        let typed = describe_event(&WindowEvent::KeyEvent(key));
+        let pressed = describe_event(&WindowEvent::RawKeyEvent(raw));
+
+        // Only that a key event happened: not which key, not the modifiers,
+        // and not the code of the key.
+        assert_eq!(typed, "KeyEvent");
+        assert_eq!(pressed, "RawKeyEvent");
+        for text in [typed, pressed] {
+            assert!(!text.contains('Ж') && !text.contains("CTRL") && !text.contains("30"));
+        }
+    }
+
+    #[test]
     fn the_size_of_dropped_text_is_logged_instead() {
         let event = WindowEvent::DroppedString("abc".to_string());
         assert_eq!(describe_event(&event), "DroppedString(3 bytes)");
