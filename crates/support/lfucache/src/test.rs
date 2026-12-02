@@ -492,3 +492,71 @@ fn basic() {
 "#
     );
 }
+
+#[test]
+fn zero_capacity_stores_nothing_and_does_not_hang() {
+    let mut cache = LfuCacheU64::<&'static str>::with_capacity(0);
+    cache.put(1, "hello");
+    cache.put(1, "again");
+    assert!(cache.get(&1).is_none());
+    assert_eq!(cache.len, 0);
+}
+
+#[test]
+fn a_very_old_entry_still_decays() {
+    let mut cache = LfuCacheU64::with_capacity(4);
+    cache.put(1, 1);
+    for _ in 0..20 {
+        cache.get(&1);
+    }
+    // An age of exactly 655_360 ticks used to truncate to a delta of 0.
+    cache.tick = cache.tick.wrapping_add(655_360);
+    cache.decay_least_recent();
+    assert_eq!(frequency_order(&cache)[0].freq, 0);
+}
+
+#[test]
+fn ticks_wrap_instead_of_overflowing() {
+    let mut cache = LfuCacheU64::with_capacity(4);
+    cache.tick = u32::MAX;
+    cache.put(1, 1);
+    assert_eq!(cache.tick, 0);
+    assert_eq!(cache.get(&1), Some(&1));
+}
+
+#[test]
+fn capacity_can_go_to_zero_and_back_on_a_config_reload() {
+    fn zero(_: &ConfigHandle) -> usize {
+        0
+    }
+    fn one(_: &ConfigHandle) -> usize {
+        1
+    }
+    let config = onlyterm_config::configuration();
+    let mut cache = LfuCacheU64::<&'static str>::with_capacity(1);
+    cache.put(1, "a");
+    assert_eq!(cache.get(&1), Some(&"a"));
+
+    cache.cap_func = zero;
+    cache.update_config(&config);
+    assert_eq!(cache.len, 0, "shrinking to zero empties the cache");
+    cache.put(2, "b");
+    assert_eq!(cache.len, 0, "a disabled cache stores nothing");
+
+    cache.cap_func = one;
+    cache.update_config(&config);
+    cache.put(3, "c");
+    assert_eq!(cache.get(&3), Some(&"c"));
+}
+
+#[test]
+fn a_cache_constructed_with_zero_capacity_stores_nothing() {
+    fn zero(_: &ConfigHandle) -> usize {
+        0
+    }
+    let config = onlyterm_config::configuration();
+    let mut cache = LfuCacheU64::<&'static str>::new("hit", "miss", zero, &config);
+    cache.put(1, "a");
+    assert!(cache.get(&1).is_none());
+    assert_eq!(cache.len, 0);
+}

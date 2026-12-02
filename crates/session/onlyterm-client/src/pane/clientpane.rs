@@ -1,6 +1,8 @@
 use crate::domain::ClientInner;
+use crate::pane::input_queue::InputQueue;
 use crate::pane::mousestate::MouseState;
 use crate::pane::renderable::{hydrate_lines, RenderableInner, RenderableState};
+use crate::pane::update_order::UpdateOrder;
 use anyhow::bail;
 use async_trait::async_trait;
 use onlyterm_codec::*;
@@ -57,6 +59,8 @@ pub struct ClientPane {
     config: Mutex<Option<Arc<dyn TerminalConfiguration>>>,
     unseen_output: Mutex<bool>,
     progress: Mutex<Progress>,
+    /// Keeps the updates of the screen in the order they arrived.
+    update_order: UpdateOrder,
 }
 
 impl ClientPane {
@@ -68,10 +72,7 @@ impl ClientPane {
         title: &str,
     ) -> Self {
         let local_pane_id = alloc_pane_id();
-        let writer = PaneWriter {
-            client: Arc::clone(client),
-            remote_pane_id,
-        };
+        let writer = PaneWriter::new(client, remote_pane_id);
 
         let mouse = Arc::new(Mutex::new(MouseState::new(
             remote_pane_id,
@@ -140,12 +141,15 @@ impl ClientPane {
             user_vars: Mutex::new(HashMap::new()),
             config: Mutex::new(None),
             progress: Mutex::new(Progress::default()),
+            update_order: UpdateOrder::default(),
         }
     }
 
     pub async fn process_unilateral(&self, pdu: Pdu) -> anyhow::Result<()> {
         match pdu {
             Pdu::GetPaneRenderChangesResponse(mut delta) => {
+                // The place of this update in line, taken before anything is awaited.
+                let mut turn = self.update_order.enter();
                 *self.mouse_grabbed.lock() = delta.mouse_grabbed;
                 {
                     let mut encoding = self.keyboard_encoding.lock();
@@ -164,6 +168,8 @@ impl ClientPane {
                 let bonus_lines = std::mem::take(&mut delta.bonus_lines);
                 let client = { Arc::clone(&self.renderable.lock().inner.borrow().client) };
                 let bonus_lines = hydrate_lines(client, delta.pane_id, bonus_lines).await;
+                // An older update that is still fetching its images goes first.
+                turn.wait_for_turn().await;
 
                 self.renderable
                     .lock()
@@ -691,18 +697,39 @@ impl Pane for ClientPane {
     }
 }
 
+/// The writer of a pane on the server. A write is made from the GUI thread and
+/// does not wait for the server: it queues the data (see `InputQueue`), which a
+/// task of the pane sends in order.
 struct PaneWriter {
-    client: Arc<ClientInner>,
-    remote_pane_id: TabId,
+    queue: InputQueue,
+}
+
+impl PaneWriter {
+    fn new(client: &Arc<ClientInner>, remote_pane_id: PaneId) -> Self {
+        let (queue, drain) = InputQueue::new({
+            let client = Arc::clone(client);
+            move |data: Vec<u8>| {
+                let client = Arc::clone(&client);
+                async move {
+                    client
+                        .client
+                        .write_to_pane(WriteToPane {
+                            pane_id: remote_pane_id,
+                            data,
+                        })
+                        .await?;
+                    Ok(())
+                }
+            }
+        });
+        onlyterm_promise::spawn::spawn(drain).detach();
+        Self { queue }
+    }
 }
 
 impl std::io::Write for PaneWriter {
     fn write(&mut self, data: &[u8]) -> Result<usize, std::io::Error> {
-        onlyterm_promise::spawn::block_on(self.client.client.write_to_pane(WriteToPane {
-            pane_id: self.remote_pane_id,
-            data: data.to_vec(),
-        }))
-        .map_err(|e| std::io::Error::other(format!("{}", e)))?;
+        self.queue.push(data)?;
         Ok(data.len())
     }
 

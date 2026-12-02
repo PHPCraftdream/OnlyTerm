@@ -29,6 +29,14 @@ type AHashMap<K, V> = HashMap<K, V, RandomState>;
 
 const PLACEHOLDER_FRAME_HASH: [u8; 32] = [0x4f; 32];
 
+/// The image cache holds the playback state of the images on screen (current
+/// frame, when it started, the decoder), not only results that can be
+/// recomputed. With no room for it an animation restarts on every paint and its
+/// decoder starts again, so at least one entry is always kept.
+fn image_cache_capacity(configured: usize) -> usize {
+    configured.max(1)
+}
+
 fn decoder_poll_deadline(now: Instant) -> Instant {
     now + IMAGE_DECODE_POLL_INTERVAL
 }
@@ -60,7 +68,7 @@ impl GlyphCache {
             image_cache: LfuCache::new(
                 "glyph_cache.image_cache.hit.rate",
                 "glyph_cache.image_cache.miss.rate",
-                |config| config.glyph_cache_image_cache_size,
+                |config| image_cache_capacity(config.glyph_cache_image_cache_size),
                 &fonts.config(),
             ),
             frame_cache: HashMap::new(),
@@ -69,7 +77,7 @@ impl GlyphCache {
             block_glyphs: AHashMap::default(),
             cursor_glyphs: HashMap::new(),
             color: HashMap::new(),
-            min_frame_duration: Duration::from_millis(1000 / fonts.config().max_fps),
+            min_frame_duration: Duration::from_millis(fonts.config().min_frame_interval_ms()),
         })
     }
 }

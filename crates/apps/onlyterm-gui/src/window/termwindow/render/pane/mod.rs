@@ -966,7 +966,7 @@ impl crate::TermWindow {
             // This fixes Cause B's livelock by ensuring forward progress even
             // when the deadline is consistently tripped.
             if sweep_outcome.deferred_any {
-                let interval_ms = 1000 / self.config.max_fps.max(1);
+                let interval_ms = self.config.min_frame_interval_ms();
                 let next_due = Instant::now() + std::time::Duration::from_millis(interval_ms);
                 self.schedule_budget_repaint(next_due);
             }

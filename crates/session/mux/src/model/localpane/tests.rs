@@ -321,6 +321,144 @@ fn make_pane_with_tracked_writer() -> (
     (pane, pty_dropped, writer_dropped)
 }
 
+/// A pty on the end of which there is no process to interrupt (a serial
+/// port): closing the pane must not send it Ctrl+C.
+struct NoInterruptPty(FakeMasterPty);
+
+impl MasterPty for NoInterruptPty {
+    fn resize(&self, size: PtySize) -> anyhow::Result<()> {
+        self.0.resize(size)
+    }
+    fn get_size(&self) -> anyhow::Result<PtySize> {
+        self.0.get_size()
+    }
+    fn try_clone_reader(&self) -> anyhow::Result<Box<dyn Read + Send>> {
+        self.0.try_clone_reader()
+    }
+    fn take_writer(&self) -> anyhow::Result<Box<dyn Write + Send>> {
+        self.0.take_writer()
+    }
+    fn interrupts_on_close(&self) -> bool {
+        false
+    }
+}
+
+/// A writer that keeps what was written to it and notes when it is dropped.
+struct RecordingWriter {
+    written: Arc<Mutex<Vec<u8>>>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Write for RecordingWriter {
+    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+        self.written.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> IoResult<()> {
+        Ok(())
+    }
+}
+
+impl Drop for RecordingWriter {
+    fn drop(&mut self) {
+        self.dropped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A pane whose pty and writer are observable, see `NoInterruptPty`.
+struct PaneWithoutInterrupt {
+    pane: Arc<LocalPane>,
+    pty_dropped: Arc<std::sync::atomic::AtomicBool>,
+    writer_dropped: Arc<std::sync::atomic::AtomicBool>,
+    written: Arc<Mutex<Vec<u8>>>,
+}
+
+fn make_pane_without_interrupt() -> PaneWithoutInterrupt {
+    let size = TerminalSize {
+        rows: ROWS,
+        cols: COLS,
+        pixel_width: COLS * 8,
+        pixel_height: ROWS * 16,
+        dpi: 0,
+    };
+    let terminal = Terminal::new(
+        size,
+        Arc::new(TestConfig),
+        "OnlyTerm",
+        "0.0.0",
+        Box::new(Vec::new()),
+    );
+    let pty_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pty = Box::new(NoInterruptPty(FakeMasterPty {
+        size: Mutex::new(PtySize {
+            rows: ROWS as u16,
+            cols: COLS as u16,
+            pixel_width: 0,
+            pixel_height: 0,
+        }),
+        dropped: Arc::clone(&pty_dropped),
+    }));
+    let writer_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let written = Arc::new(Mutex::new(vec![]));
+    let writer = Box::new(RecordingWriter {
+        written: Arc::clone(&written),
+        dropped: Arc::clone(&writer_dropped),
+    });
+    let pane = Arc::new(LocalPane::new(
+        1,
+        terminal,
+        Box::new(NeverExitChild),
+        pty,
+        writer,
+        1,
+        "test".to_string(),
+        None,
+    ));
+    PaneWithoutInterrupt {
+        pane,
+        pty_dropped,
+        writer_dropped,
+        written,
+    }
+}
+
+/// Closing a serial-port tab used to send Ctrl+C (0x03) to the device, and to
+/// hold the port for the 5 s grace period before letting go of it.
+#[test]
+fn closing_a_pane_without_a_process_sends_nothing_and_lets_go_at_once() {
+    let PaneWithoutInterrupt {
+        pane,
+        pty_dropped,
+        writer_dropped,
+        written,
+    } = make_pane_without_interrupt();
+    pane.kill();
+
+    assert!(
+        pty_dropped.load(std::sync::atomic::Ordering::SeqCst),
+        "the pty must be dropped at once, not after the grace period"
+    );
+    assert!(
+        writer_dropped.load(std::sync::atomic::Ordering::SeqCst),
+        "the writer must be dropped at once: it holds the port"
+    );
+    assert!(
+        written.lock().is_empty(),
+        "no byte may reach the device because the tab was closed"
+    );
+}
+
+/// The counterpart: a pane with a process still gets its soft interrupt and
+/// grace period, so only panes without a process changed.
+#[test]
+fn closing_a_pane_with_a_process_still_defers_the_drop() {
+    let (pane, pty_dropped, writer_dropped) = make_pane_with_tracked_writer();
+    pane.kill();
+    assert!(!pty_dropped.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!writer_dropped.load(std::sync::atomic::Ordering::SeqCst));
+}
+
 /// Like `make_pane`, but with a `BlockingWriter` in place of the
 /// plain `Vec::new()` writer, so tests can prove `kill()` never
 /// blocks on the caller's thread even when writing the soft-signal

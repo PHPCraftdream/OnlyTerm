@@ -538,10 +538,8 @@ impl WindowInner {
     fn sync_top_clip(&mut self) {
         let hwnd = self.hwnd.0;
         // SAFETY: called only while WindowInner owns a live parent HWND.
-        let Some(wanted) = (unsafe { top_clip(hwnd) }) else {
-            return;
-        };
-        if wanted == self.caption.clip {
+        let wanted = unsafe { top_clip(hwnd) };
+        if layout::clip_step(wanted, self.caption.clip) == layout::ClipStep::Keep {
             return;
         }
         // Bound to this window instance: its HWND can be destroyed and reused
@@ -561,11 +559,6 @@ impl WindowInner {
             if !std::ptr::eq(owner, Rc::as_ptr(&window)) {
                 return;
             }
-            // SAFETY: the HWND is this live window, on its GUI thread. The state
-            // is read again: it may have changed since the task was queued.
-            let Some(now) = (unsafe { top_clip(hwnd) }) else {
-                return;
-            };
             // Applying re-enters the window procedure, which needs the window
             // state: change nothing while it is in use (a later sync retries).
             // The guard is gone before the call below.
@@ -573,10 +566,16 @@ impl WindowInner {
                 Ok(window) => window.caption.clip,
                 Err(_) => return,
             };
+            // SAFETY: the HWND is this live window, on its GUI thread. The state
+            // is read again: it may have changed since the task was queued.
+            let now = unsafe { top_clip(hwnd) };
             // Applying sends messages that run this sync again: skip what is
             // already in place, so they do not apply it over and over.
+            let layout::ClipStep::Apply(now) = layout::clip_step(now, applied) else {
+                return;
+            };
             // SAFETY: as above.
-            if applied == now || !unsafe { apply_top_clip(hwnd, now) } {
+            if !unsafe { apply_top_clip(hwnd, now) } {
                 return;
             }
             // Not recorded when the state is busy: the next sync applies it again.

@@ -11,6 +11,8 @@ use smol::block_on;
 use smol::channel::{bounded, unbounded, Receiver, Sender};
 use smol::prelude::*;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use thiserror::Error;
@@ -40,9 +42,16 @@ enum ReaderMessage {
     },
 }
 
+/// How many requests may be waiting for the server's answer at once. The
+/// normal number is a handful; this is there for a server that stops
+/// answering, so that the callers that wait for it do not pile up.
+const MAX_PENDING_REQUESTS: usize = 4096;
+
 #[derive(Clone)]
 pub struct Client {
     sender: Sender<ReaderMessage>,
+    /// Requests sent and not yet answered.
+    pending_requests: Arc<AtomicUsize>,
     local_domain_id: Option<DomainId>,
     pub client_id: ClientId,
     client_domain_config: ClientDomainConfig,
@@ -100,6 +109,32 @@ macro_rules! rpc {
             }
         }
     };
+}
+
+/// A request that has been sent and not yet answered: counted for as long as
+/// it lives, and refused when there are too many.
+struct PendingRequest<'a> {
+    count: &'a AtomicUsize,
+}
+
+impl<'a> PendingRequest<'a> {
+    fn enter(count: &'a AtomicUsize, limit: usize) -> anyhow::Result<Self> {
+        let before = count.fetch_add(1, Ordering::SeqCst);
+        if before >= limit {
+            count.fetch_sub(1, Ordering::SeqCst);
+            bail!(
+                "the server has {before} requests that it has not answered; \
+                 not sending more"
+            );
+        }
+        Ok(Self { count })
+    }
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
@@ -354,6 +389,7 @@ impl Client {
 
         Self {
             sender,
+            pending_requests: Arc::new(AtomicUsize::new(0)),
             local_domain_id,
             is_reconnectable,
             is_local,
@@ -523,6 +559,7 @@ impl Client {
     }
 
     pub async fn send_pdu(&self, pdu: Pdu) -> anyhow::Result<Pdu> {
+        let _pending = PendingRequest::enter(&self.pending_requests, MAX_PENDING_REQUESTS)?;
         let (promise, rx) = bounded(1);
         self.sender
             .send(ReaderMessage::SendPdu { pdu, promise })

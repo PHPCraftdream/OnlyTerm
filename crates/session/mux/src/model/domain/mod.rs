@@ -107,6 +107,11 @@ pub trait Domain: Downcast + Send + Sync {
             Some(p) => p,
             None => anyhow::bail!("invalid pane id {}", pane_id),
         };
+        // A pane is not split off itself: it would be taken out of its tab
+        // first, and there would be nothing left to split.
+        if matches!(&source, SplitSource::MovePane(src) if *src == pane_id) {
+            anyhow::bail!("pane {} cannot be moved next to itself", pane_id);
+        }
         let pane_index = target.index;
         let whole_size = tab.get_size();
         let total = match (split_request.top_level, split_request.direction) {
@@ -132,6 +137,9 @@ pub trait Domain: Downcast + Send + Sync {
         }
 
         let spawned_here = matches!(&source, SplitSource::Spawn { .. });
+        // A pane moved from another tab leaves it only once it has a place in
+        // this one: a move that fails changes nothing.
+        let mut leaves: Option<(Arc<Tab>, PaneId)> = None;
         let pane = match source {
             SplitSource::Spawn {
                 command,
@@ -149,15 +157,27 @@ pub trait Domain: Downcast + Send + Sync {
                     None => anyhow::bail!("Invalid tab id {}", src_tab),
                 };
 
-                let pane = src_tab.remove_pane(src_pane_id).ok_or_else(|| {
-                    anyhow::anyhow!("pane {} not found in its containing tab!?", src_pane_id)
-                })?;
-
-                if src_tab.is_dead() {
-                    mux.remove_tab(src_tab.tab_id());
+                if Arc::ptr_eq(&src_tab, &tab) {
+                    // Within one tab the pane has to be out of the tree before
+                    // it goes back in elsewhere in it.
+                    src_tab.remove_pane(src_pane_id).ok_or_else(|| {
+                        anyhow::anyhow!("pane {} not found in its containing tab!?", src_pane_id)
+                    })?
+                } else {
+                    let pane = src_tab
+                        .iter_panes_ignoring_zoom()
+                        .into_iter()
+                        .find(|positioned| positioned.pane.pane_id() == src_pane_id)
+                        .map(|positioned| positioned.pane)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "pane {} not found in its containing tab!?",
+                                src_pane_id
+                            )
+                        })?;
+                    leaves = Some((src_tab, src_pane_id));
+                    pane
                 }
-
-                pane
             }
         };
         let discard_spawned = || {
@@ -201,6 +221,12 @@ pub trait Domain: Downcast + Send + Sync {
         if let Err(err) = tab.split_and_insert(final_pane_index, split_request, Arc::clone(&pane)) {
             discard_spawned();
             return Err(err);
+        }
+        if let Some((src_tab, src_pane_id)) = leaves {
+            src_tab.remove_pane(src_pane_id);
+            if src_tab.is_dead() {
+                mux.remove_tab(src_tab.tab_id());
+            }
         }
         Ok(pane)
     }

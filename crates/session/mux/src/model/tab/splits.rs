@@ -258,6 +258,19 @@ impl TabInner {
         if self.zoomed.is_some() {
             return;
         }
+        // Next and Prev name a pane, not an edge to move: there is nothing to
+        // resize. This is told before the tree is taken apart below; the
+        // direction comes from the config, the CLI and the mux protocol.
+        let (split_direction, delta) = match direction {
+            PaneDirection::Left => (SplitDirection::Horizontal, -(amount as isize)),
+            PaneDirection::Right => (SplitDirection::Horizontal, amount as isize),
+            PaneDirection::Up => (SplitDirection::Vertical, -(amount as isize)),
+            PaneDirection::Down => (SplitDirection::Vertical, amount as isize),
+            PaneDirection::Next | PaneDirection::Prev => {
+                log::warn!("cannot adjust the size of a pane towards {direction:?}");
+                return;
+            }
+        };
         let active_index = self.active;
         let mut cursor = self.pane.take().unwrap().cursor();
         let mut index = 0;
@@ -284,16 +297,6 @@ impl TabInner {
         // We are on the active leaf.
         // Now we go up until we find the parent node that is
         // aligned with the desired direction.
-        let split_direction = match direction {
-            PaneDirection::Left | PaneDirection::Right => SplitDirection::Horizontal,
-            PaneDirection::Up | PaneDirection::Down => SplitDirection::Vertical,
-            PaneDirection::Next | PaneDirection::Prev => unreachable!(),
-        };
-        let delta = match direction {
-            PaneDirection::Down | PaneDirection::Right => amount as isize,
-            PaneDirection::Up | PaneDirection::Left => -(amount as isize),
-            PaneDirection::Next | PaneDirection::Prev => unreachable!(),
-        };
         loop {
             match cursor.go_up() {
                 Ok(mut c) => {

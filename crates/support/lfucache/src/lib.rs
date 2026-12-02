@@ -176,7 +176,9 @@ impl<K: Hash + Eq + Clone + Debug, V, S: Default + BuildHasher> LfuCache<K, V, S
                 return;
             }
 
-            let delta = ((self.tick - *entry.last_tick.borrow()) / 10) as u16;
+            // Ticks wrap; saturate instead of truncating a large age to a small one.
+            let age = self.tick.wrapping_sub(*entry.last_tick.borrow()) / 10;
+            let delta = age.min(u32::from(u16::MAX)) as u16;
             if delta <= 1 {
                 // No point removing/reinserting in the rbtree if there is no change
                 return;
@@ -265,7 +267,7 @@ impl<K: Hash + Eq + Clone + Debug, V, S: Default + BuildHasher> LfuCache<K, V, S
                 let entry = cursor.into_ref()?;
                 self.hit.record(1.);
 
-                self.tick += 1;
+                self.tick = self.tick.wrapping_add(1);
 
                 *entry.last_tick.borrow_mut() = self.tick;
 
@@ -296,9 +298,13 @@ impl<K: Hash + Eq + Clone + Debug, V, S: Default + BuildHasher> LfuCache<K, V, S
     }
 
     pub fn put(&mut self, k: K, v: V) {
+        // A zero capacity disables the cache: there is no room to make.
+        if self.cap == 0 {
+            return;
+        }
         let bucket = self.bucket_for_key(&k);
 
-        self.tick += 1;
+        self.tick = self.tick.wrapping_add(1);
 
         // Remove any prior value
         {

@@ -210,22 +210,29 @@ impl TmuxCommand for ListCommands {
             None => anyhow::bail!("Tmux domain lost"),
         };
 
-        let mut support_commands = tmux_domain.inner.support_commands.lock();
-
-        for line in result.output.split('\n') {
-            if line.is_empty() {
-                continue;
+        {
+            let mut support_commands = tmux_domain.inner.support_commands.lock();
+            for line in result.output.split('\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                let v: Vec<&str> = line.split(' ').collect();
+                support_commands.insert(v[0].to_string(), line.to_string());
             }
-            let v: Vec<&str> = line.split(' ').collect();
-            support_commands.insert(v[0].to_string(), line.to_string());
         }
 
-        let mut cmd_queue = tmux_domain.inner.cmd_queue.as_ref().lock();
-        if let Some(session) = *tmux_domain.inner.tmux_session.lock() {
-            cmd_queue.push_back(Box::new(ListAllWindows {
-                session_id: session,
-                window_id: None,
-            }));
+        // The session is read first: its lock is not held while the queue is.
+        let session = *tmux_domain.inner.tmux_session.lock();
+        if let Some(session) = session {
+            tmux_domain
+                .inner
+                .cmd_queue
+                .as_ref()
+                .lock()
+                .push_back(Box::new(ListAllWindows {
+                    session_id: session,
+                    window_id: None,
+                }));
             TmuxDomainState::schedule_send_next_command(domain_id);
         }
 
