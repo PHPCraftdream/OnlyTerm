@@ -1,4 +1,5 @@
 use crate::domain::ClientInner;
+use crate::pane::input_queue::InputQueue;
 use crate::pane::mousestate::MouseState;
 use crate::pane::renderable::{hydrate_lines, RenderableInner, RenderableState};
 use anyhow::bail;
@@ -68,10 +69,7 @@ impl ClientPane {
         title: &str,
     ) -> Self {
         let local_pane_id = alloc_pane_id();
-        let writer = PaneWriter {
-            client: Arc::clone(client),
-            remote_pane_id,
-        };
+        let writer = PaneWriter::new(client, remote_pane_id);
 
         let mouse = Arc::new(Mutex::new(MouseState::new(
             remote_pane_id,
@@ -687,18 +685,39 @@ impl Pane for ClientPane {
     }
 }
 
+/// The writer of a pane on the server. A write is made from the GUI thread and
+/// does not wait for the server: it queues the data (see `InputQueue`), which a
+/// task of the pane sends in order.
 struct PaneWriter {
-    client: Arc<ClientInner>,
-    remote_pane_id: TabId,
+    queue: InputQueue,
+}
+
+impl PaneWriter {
+    fn new(client: &Arc<ClientInner>, remote_pane_id: PaneId) -> Self {
+        let (queue, drain) = InputQueue::new({
+            let client = Arc::clone(client);
+            move |data: Vec<u8>| {
+                let client = Arc::clone(&client);
+                async move {
+                    client
+                        .client
+                        .write_to_pane(WriteToPane {
+                            pane_id: remote_pane_id,
+                            data,
+                        })
+                        .await?;
+                    Ok(())
+                }
+            }
+        });
+        onlyterm_promise::spawn::spawn(drain).detach();
+        Self { queue }
+    }
 }
 
 impl std::io::Write for PaneWriter {
     fn write(&mut self, data: &[u8]) -> Result<usize, std::io::Error> {
-        onlyterm_promise::spawn::block_on(self.client.client.write_to_pane(WriteToPane {
-            pane_id: self.remote_pane_id,
-            data: data.to_vec(),
-        }))
-        .map_err(|e| std::io::Error::other(format!("{}", e)))?;
+        self.queue.push(data)?;
         Ok(data.len())
     }
 
