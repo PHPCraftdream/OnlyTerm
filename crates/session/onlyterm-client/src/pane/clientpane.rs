@@ -2,6 +2,7 @@ use crate::domain::ClientInner;
 use crate::pane::input_queue::InputQueue;
 use crate::pane::mousestate::MouseState;
 use crate::pane::renderable::{hydrate_lines, RenderableInner, RenderableState};
+use crate::pane::update_order::UpdateOrder;
 use anyhow::bail;
 use async_trait::async_trait;
 use onlyterm_codec::*;
@@ -58,6 +59,8 @@ pub struct ClientPane {
     config: Mutex<Option<Arc<dyn TerminalConfiguration>>>,
     unseen_output: Mutex<bool>,
     progress: Mutex<Progress>,
+    /// Keeps the updates of the screen in the order they arrived.
+    update_order: UpdateOrder,
 }
 
 impl ClientPane {
@@ -138,12 +141,15 @@ impl ClientPane {
             user_vars: Mutex::new(HashMap::new()),
             config: Mutex::new(None),
             progress: Mutex::new(Progress::default()),
+            update_order: UpdateOrder::default(),
         }
     }
 
     pub async fn process_unilateral(&self, pdu: Pdu) -> anyhow::Result<()> {
         match pdu {
             Pdu::GetPaneRenderChangesResponse(mut delta) => {
+                // The place of this update in line, taken before anything is awaited.
+                let mut turn = self.update_order.enter();
                 *self.mouse_grabbed.lock() = delta.mouse_grabbed;
                 {
                     let mut encoding = self.keyboard_encoding.lock();
@@ -162,6 +168,8 @@ impl ClientPane {
                 let bonus_lines = std::mem::take(&mut delta.bonus_lines);
                 let client = { Arc::clone(&self.renderable.lock().inner.borrow().client) };
                 let bonus_lines = hydrate_lines(client, delta.pane_id, bonus_lines).await;
+                // An older update that is still fetching its images goes first.
+                turn.wait_for_turn().await;
 
                 self.renderable
                     .lock()
