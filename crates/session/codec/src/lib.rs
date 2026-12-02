@@ -479,17 +479,16 @@ mod test {
         );
     }
 
-    /// End-to-end round-trip benchmark over a real Unix domain socket (the
-    /// same transport `onlyterm-mux-server`/`onlyterm-client` actually use),
-    /// comparing sending a `GetLinesResponse` (the PDU a scroll/redraw
-    /// fetches) always-raw versus letting it auto-compress the way
-    /// `Pdu::encode` does in production. Not a correctness test -- it just
-    /// prints timings; run with `cargo test --release -p onlyterm-codec
-    /// bench_socket_roundtrip -- --nocapture` to see the numbers.
+    /// A `GetLinesResponse` (the PDU that a scroll or a redraw fetches) over a
+    /// real Unix domain socket, the transport that `onlyterm-mux-server` and
+    /// `onlyterm-client` use. `serialize` does not compress on this transport,
+    /// so what goes out is the raw encoding, byte for byte, and what comes in
+    /// is that. (This used to be a "raw versus compressed" timing, in which
+    /// both sides were the same raw encoding and only the timings differed by
+    /// chance.)
     #[test]
-    fn bench_socket_roundtrip_raw_vs_compressed() {
+    fn a_get_lines_response_crosses_a_socket_as_its_raw_encoding() {
         use onlyterm_uds::{UnixListener, UnixStream};
-        use std::time::Instant;
 
         let attrs = termwiz::cell::CellAttributes::default();
         let mut lines = Vec::new();
@@ -507,68 +506,55 @@ mod test {
             lines: SerializedLines::from(lines),
         };
 
-        const ITERATIONS: u64 = 200;
+        const ROUND_TRIPS: u64 = 20;
         const GET_LINES_RESPONSE_IDENT: u64 = 23;
 
-        fn run_variant(name: &str, response: &GetLinesResponse, force_raw: bool) {
-            let sock_path = std::env::temp_dir().join(format!(
-                "onlyterm-codec-bench-{}-{name}.sock",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_file(&sock_path);
-            let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+        // The raw encoding, made by hand...
+        let mut raw = Vec::new();
+        response
+            .serialize(&mut varbincode::Serializer::new(&mut raw))
+            .expect("raw serialize");
+        // ...is what `serialize` makes.
+        let (sent, is_compressed) = serialize(&response).expect("serialize");
+        assert!(!is_compressed, "serialize does not compress");
+        assert_eq!(sent, raw);
 
-            let server = std::thread::spawn(move || {
-                let (mut stream, _addr) = listener.accept().expect("accept");
-                for serial in 0..ITERATIONS {
-                    let decoded = decode_raw(&mut stream).expect("server decode");
-                    assert_eq!(decoded.serial, serial);
-                    let _resp: GetLinesResponse =
-                        deserialize(std::io::Cursor::new(&decoded.data), decoded.is_compressed)
-                            .expect("server deserialize");
-                    encode_raw(0, serial, b"", false, &mut stream).expect("server ack");
-                }
-            });
+        let sock_path =
+            std::env::temp_dir().join(format!("onlyterm-codec-socket-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
 
-            let mut client = UnixStream::connect(&sock_path).expect("connect unix socket");
-            let mut total_bytes = 0usize;
-            let start = Instant::now();
-            for serial in 0..ITERATIONS {
-                let (data, is_compressed) = if force_raw {
-                    let mut buf = Vec::new();
-                    let mut encode = varbincode::Serializer::new(&mut buf);
-                    response.serialize(&mut encode).expect("raw serialize");
-                    (buf, false)
-                } else {
-                    serialize(response).expect("auto serialize")
-                };
-                total_bytes += data.len();
-                encode_raw(
-                    GET_LINES_RESPONSE_IDENT,
-                    serial,
-                    &data,
-                    is_compressed,
-                    &mut client,
-                )
-                .expect("client encode");
-                let _ack = decode_raw(&mut client).expect("client decode ack");
+        let expected = raw.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _addr) = listener.accept().expect("accept");
+            for serial in 0..ROUND_TRIPS {
+                let decoded = decode_raw(&mut stream).expect("server decode");
+                assert_eq!(decoded.serial, serial);
+                assert_eq!(decoded.ident, GET_LINES_RESPONSE_IDENT);
+                assert!(!decoded.is_compressed);
+                assert_eq!(decoded.data, expected, "the bytes came across as sent");
+                let _resp: GetLinesResponse =
+                    deserialize(std::io::Cursor::new(&decoded.data), decoded.is_compressed)
+                        .expect("server deserialize");
+                encode_raw(0, serial, b"", false, &mut stream).expect("server ack");
             }
-            let elapsed = start.elapsed();
+        });
 
-            server.join().expect("server thread");
-            let _ = std::fs::remove_file(&sock_path);
-
-            println!(
-                "{name}: {} round trips over a real unix socket in {:?} ({:?}/iter), \
-                 avg {} bytes/msg",
-                ITERATIONS,
-                elapsed,
-                elapsed / ITERATIONS as u32,
-                total_bytes / ITERATIONS as usize,
-            );
+        let mut client = UnixStream::connect(&sock_path).expect("connect unix socket");
+        for serial in 0..ROUND_TRIPS {
+            encode_raw(
+                GET_LINES_RESPONSE_IDENT,
+                serial,
+                &sent,
+                is_compressed,
+                &mut client,
+            )
+            .expect("client encode");
+            let ack = decode_raw(&mut client).expect("client decode ack");
+            assert_eq!(ack.serial, serial);
         }
 
-        run_variant("raw", &response, true);
-        run_variant("auto-compress", &response, false);
+        server.join().expect("server thread");
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

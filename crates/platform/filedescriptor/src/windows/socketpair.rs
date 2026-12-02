@@ -256,7 +256,13 @@ fn verify_handshake_token(candidate: &FileDescriptor, token: &[u8; HANDSHAKE_TOK
         filled += n as usize;
     }
 
-    received == *token
+    same_token(&received, token)
+}
+
+/// Whether the two tokens are equal, in a time that does not depend on where
+/// they first differ. They have the same, public, length.
+fn same_token(a: &[u8; HANDSHAKE_TOKEN_LEN], b: &[u8; HANDSHAKE_TOKEN_LEN]) -> bool {
+    a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
 #[cfg(test)]
@@ -317,6 +323,17 @@ mod test {
         let (accepted, mut connector) = accepted_pair();
         connector.write_all(&token).unwrap();
         assert!(verify_handshake_token(&accepted, &token));
+    }
+
+    #[test]
+    fn same_token_finds_a_difference_in_any_place() {
+        let token = [0x42u8; HANDSHAKE_TOKEN_LEN];
+        assert!(same_token(&token, &token));
+        for place in [0, HANDSHAKE_TOKEN_LEN / 2, HANDSHAKE_TOKEN_LEN - 1] {
+            let mut other = token;
+            other[place] ^= 0x01;
+            assert!(!same_token(&token, &other), "place {place}");
+        }
     }
 
     #[test]

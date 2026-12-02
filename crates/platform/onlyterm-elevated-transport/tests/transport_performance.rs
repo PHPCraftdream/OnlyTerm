@@ -161,6 +161,9 @@ fn bench_throughput_websocket_bridge() {
     barrier.wait();
     let start = Instant::now();
 
+    // What arrived is counted, not assumed: the rate below is of the payload
+    // that was checked, so a transport that loses or cuts data cannot look fast.
+    let mut received = 0usize;
     for serial in 0..NUM_PDUS {
         let decoded = decode_pdu_timeout(
             &mut client_stream,
@@ -175,10 +178,27 @@ fn bench_throughput_websocket_bridge() {
         });
 
         assert_eq!(decoded.serial, serial as u64);
+        match &decoded.pdu {
+            Pdu::WriteToPane(write) => {
+                assert_eq!(write.pane_id, 42);
+                assert_eq!(write.data.len(), PDU_PAYLOAD_SIZE, "PDU {serial} was cut");
+                assert!(
+                    write
+                        .data
+                        .iter()
+                        .enumerate()
+                        .all(|(i, byte)| *byte == (i % 256) as u8),
+                    "PDU {serial} arrived changed"
+                );
+                received += write.data.len();
+            }
+            other => panic!("PDU {serial} is not what was sent: {other:?}"),
+        }
     }
 
     let elapsed = start.elapsed();
-    let throughput_mb_per_sec = (TOTAL_BYTES as f64) / (elapsed.as_secs_f64() * 1024.0 * 1024.0);
+    assert_eq!(received, TOTAL_BYTES, "not everything arrived");
+    let throughput_mb_per_sec = (received as f64) / (elapsed.as_secs_f64() * 1024.0 * 1024.0);
 
     println!(
         "WebSocket bridge throughput: {:.2} MiB/s ({} bytes in {:.2}s)",
@@ -259,6 +279,9 @@ fn bench_throughput_socketpair_baseline() {
     barrier.wait();
     let start = Instant::now();
 
+    // What arrived is counted, not assumed: the rate below is of the payload
+    // that was checked, so a transport that loses or cuts data cannot look fast.
+    let mut received = 0usize;
     for serial in 0..NUM_PDUS {
         let decoded = decode_pdu_timeout(
             &mut client_stream,
@@ -273,10 +296,27 @@ fn bench_throughput_socketpair_baseline() {
         });
 
         assert_eq!(decoded.serial, serial as u64);
+        match &decoded.pdu {
+            Pdu::WriteToPane(write) => {
+                assert_eq!(write.pane_id, 42);
+                assert_eq!(write.data.len(), PDU_PAYLOAD_SIZE, "PDU {serial} was cut");
+                assert!(
+                    write
+                        .data
+                        .iter()
+                        .enumerate()
+                        .all(|(i, byte)| *byte == (i % 256) as u8),
+                    "PDU {serial} arrived changed"
+                );
+                received += write.data.len();
+            }
+            other => panic!("PDU {serial} is not what was sent: {other:?}"),
+        }
     }
 
     let elapsed = start.elapsed();
-    let throughput_mb_per_sec = (TOTAL_BYTES as f64) / (elapsed.as_secs_f64() * 1024.0 * 1024.0);
+    assert_eq!(received, TOTAL_BYTES, "not everything arrived");
+    let throughput_mb_per_sec = (received as f64) / (elapsed.as_secs_f64() * 1024.0 * 1024.0);
 
     println!(
         "Socketpair baseline throughput: {:.2} MiB/s ({} bytes in {:.2}s)",

@@ -10,7 +10,6 @@ use onlyterm_term::{Clipboard, ClipboardSelection, DownloadHandler, TerminalSize
 use parking_lot::{
     MappedRwLockReadGuard, MappedRwLockWriteGuard, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
-use percent_encoding::percent_decode_str;
 use portable_pty::{CommandBuilder, PtySize};
 use std::collections::{HashMap, HashSet};
 use std::convert::TryInto;
@@ -20,6 +19,7 @@ use std::thread;
 
 use crate::activity::Activity;
 
+mod cwd_url;
 mod domains;
 mod notifications;
 mod panes;

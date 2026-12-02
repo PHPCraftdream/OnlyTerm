@@ -1,6 +1,7 @@
 # Privacy Policy for OnlyTerm
 
-No data about your device(s) or OnlyTerm usage leave your device.
+No data about your device(s) or OnlyTerm usage leave your device, apart
+from the update check described below, if you leave it on.
 
 ## Data Maintained by OnlyTerm
 
@@ -23,9 +24,12 @@ By default, once every 24 hours, OnlyTerm makes an HTTP request to GitHub's
 release API in order to determine if a newer version is available and to
 notify you if that is the case.
 
-The content of that request is private between your machine and GitHub.  The
-contributors to OnlyTerm cannot see inside that request and therefore cannot
-infer any information from it.
+What the request tells GitHub is what any HTTPS request does: your network
+address, and the name of the program that asks (`User-Agent: OnlyTerm-update-check`).
+It does not carry the version of OnlyTerm that you run, an identifier of
+your machine or anything from your terminals. How GitHub handles its request
+logs is up to GitHub.  The contributors to OnlyTerm cannot see inside that
+request and therefore cannot infer any information from it.
 
 If you wish, you can disable update checking. See
 [check_for_updates](docs/config/reference/config/check_for_updates.md) for

@@ -26,7 +26,17 @@ pub fn is_run_file(path: &Path) -> bool {
 pub fn run_file_for_dir(run_dir: &Path, dir: &Path) -> PathBuf {
     let text = dir.to_string_lossy();
     let trimmed = text.trim_end_matches(['\\', '/']);
-    let key = trimmed.replace('/', "\\").to_lowercase();
+    // A path that is not Unicode is not told apart from another one by its
+    // lossy text (every unpaired surrogate becomes the same U+FFFD), so its
+    // exact units are what the name is made from.
+    let key = match dir.to_str() {
+        Some(_) => trimmed.replace('/', "\\").to_lowercase(),
+        None => {
+            let raw = dir.as_os_str().as_encoded_bytes();
+            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            format!("raw:{hex}")
+        }
+    };
 
     let readable: String = trimmed
         .chars()
@@ -344,5 +354,25 @@ mod tests {
         assert!(!is_run_file(Path::new("crush.ktav")));
         assert!(!is_run_file(Path::new("onlyterm-run")));
         assert!(!is_run_file(Path::new("crush.onlyterm-run.bak")));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod non_unicode_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[test]
+    fn two_paths_that_are_not_unicode_do_not_share_a_file() {
+        // Both are "a" and one unpaired surrogate: the same text once lossy.
+        let a = PathBuf::from(OsString::from_wide(&[0x0061, 0xD800]));
+        let b = PathBuf::from(OsString::from_wide(&[0x0061, 0xD801]));
+        assert_eq!(a.to_string_lossy(), b.to_string_lossy());
+
+        let run_dir = Path::new("run");
+        assert_ne!(run_file_for_dir(run_dir, &a), run_file_for_dir(run_dir, &b));
+        // And the name of a path is still the same each time.
+        assert_eq!(run_file_for_dir(run_dir, &a), run_file_for_dir(run_dir, &a));
     }
 }

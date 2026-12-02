@@ -28,7 +28,8 @@ impl Write for TmuxPtyWriter {
             let pane_lock = self.master_pane.lock();
             pane_lock.pane_id
         };
-        log::trace!("pane:{}, content:{:?}", pane_id, buf);
+        // How much, not what: this is what the user types.
+        log::trace!("pane:{}, {} bytes", pane_id, buf.len());
         let mut cmd_queue = self.cmd_queue.lock();
         cmd_queue.push_back(Box::new(SendKeys {
             pane: pane_id,
@@ -49,7 +50,8 @@ impl Write for TmuxPty {
             let pane_lock = self.master_pane.lock();
             pane_lock.pane_id
         };
-        log::trace!("pane:{}, content:{:?}", pane_id, buf);
+        // How much, not what: this is what the user types.
+        log::trace!("pane:{}, {} bytes", pane_id, buf.len());
         let mut cmd_queue = self.cmd_queue.lock();
         cmd_queue.push_back(Box::new(SendKeys {
             pane: pane_id,

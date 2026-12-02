@@ -55,6 +55,7 @@ pub mod screen_line;
 pub mod split;
 #[path = "chrome/tab_bar.rs"]
 pub mod tab_bar;
+pub(crate) mod timer_slot;
 #[path = "chrome/window_buttons.rs"]
 pub mod window_buttons;
 
@@ -462,28 +463,22 @@ impl crate::TermWindow {
     /// in) schedules at most one pending timer at a time rather than
     /// stacking one per frame.
     pub fn schedule_budget_repaint(&self, next_due: Instant) {
-        let prior = self.scheduled_budget_repaint.borrow_mut().take();
-        match prior {
-            Some(prior) if prior <= next_due => {
-                // Already due before that time; put it back and do nothing else.
-                self.scheduled_budget_repaint.borrow_mut().replace(prior);
-                return;
-            }
-            _ => {
-                self.scheduled_budget_repaint.borrow_mut().replace(next_due);
-            }
-        }
-
         let window = match self.window.clone() {
             Some(window) => window,
             None => return,
         };
+        if !self.scheduled_budget_repaint.borrow_mut().request(next_due) {
+            // One is pending already, due at or before that time.
+            return;
+        }
         onlyterm_promise::spawn::spawn(async move {
             smol::Timer::at(next_due).await;
             let win = window.clone();
             window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
-                tw.scheduled_budget_repaint.borrow_mut().take();
-                win.invalidate();
+                // A timer that a sooner one has replaced is stale.
+                if tw.scheduled_budget_repaint.borrow_mut().fired(next_due) {
+                    win.invalidate();
+                }
             })));
         })
         .detach();

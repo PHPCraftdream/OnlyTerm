@@ -1,15 +1,15 @@
+use super::mouse_queue::MouseQueue;
 use crate::client::Client;
 use onlyterm_codec::*;
 use onlyterm_mux::tab::TabId;
-use onlyterm_term::{MouseButton, MouseEvent, MouseEventKind};
+use onlyterm_term::MouseEvent;
 use parking_lot::Mutex;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct MouseState {
     pending: AtomicBool,
-    queue: VecDeque<MouseEvent>,
+    queue: MouseQueue,
     client: Client,
     remote_pane_id: TabId,
 }
@@ -20,48 +20,12 @@ impl MouseState {
             remote_pane_id,
             client,
             pending: AtomicBool::new(false),
-            queue: VecDeque::new(),
+            queue: MouseQueue::default(),
         }
     }
 
     pub fn append(&mut self, event: MouseEvent) {
-        if let Some(last) = self.queue.back_mut() {
-            if last.modifiers == event.modifiers {
-                if last.kind == MouseEventKind::Move
-                    && event.kind == MouseEventKind::Move
-                    && last.button == event.button
-                {
-                    // Collapse any interim moves and just buffer up
-                    // the last of them
-                    *last = event;
-                    return;
-                }
-
-                // Similarly, for repeated wheel scrolls, add up the deltas
-                // rather than swamping the queue
-                match (&last.button, &event.button) {
-                    (MouseButton::WheelUp(a), MouseButton::WheelUp(b)) => {
-                        last.button = MouseButton::WheelUp(a + b);
-                        return;
-                    }
-                    (MouseButton::WheelDown(a), MouseButton::WheelDown(b)) => {
-                        last.button = MouseButton::WheelDown(a + b);
-                        return;
-                    }
-                    (MouseButton::WheelLeft(a), MouseButton::WheelLeft(b)) => {
-                        last.button = MouseButton::WheelLeft(a + b);
-                        return;
-                    }
-                    (MouseButton::WheelRight(a), MouseButton::WheelRight(b)) => {
-                        last.button = MouseButton::WheelRight(a + b);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        self.queue.push_back(event);
-        log::trace!("MouseEvent {}: queued", self.queue.len());
+        self.queue.append(event);
     }
 
     fn pop(&mut self) -> Option<MouseEvent> {

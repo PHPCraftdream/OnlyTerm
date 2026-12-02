@@ -18,6 +18,25 @@ lazy_static::lazy_static! {
     static ref SAVED_PATTERN: Mutex<HashMap<TabId, Pattern>> = Mutex::new(HashMap::new());
 }
 
+/// Remembers the search pattern of a tab, for the next time that search is
+/// opened in it. What was kept for tabs that are gone is forgotten here: the
+/// map lives as long as the process, and tab ids are not used again.
+fn remember_pattern(tab_id: TabId, pattern: Pattern) {
+    let mux = onlyterm_mux::Mux::try_get();
+    let is_alive = |id: TabId| mux.as_ref().is_none_or(|mux| mux.get_tab(id).is_some());
+    remember_pattern_in(&mut SAVED_PATTERN.lock(), tab_id, pattern, is_alive);
+}
+
+fn remember_pattern_in(
+    saved: &mut HashMap<TabId, Pattern>,
+    tab_id: TabId,
+    pattern: Pattern,
+    is_alive: impl Fn(TabId) -> bool,
+) {
+    saved.retain(|id, _| *id == tab_id || is_alive(*id));
+    saved.insert(tab_id, pattern);
+}
+
 const SEARCH_CHUNK_SIZE: StableRowIndex = 1000;
 
 pub struct CopyOverlay {
@@ -261,3 +280,44 @@ mod render;
 mod search_jobs;
 
 pub use key_tables::{copy_key_table, search_key_table};
+
+#[cfg(test)]
+mod saved_pattern_tests {
+    use super::*;
+
+    fn pattern(text: &str) -> Pattern {
+        Pattern::CaseSensitiveString(text.to_string())
+    }
+
+    #[test]
+    fn the_pattern_of_a_tab_is_remembered_and_replaced() {
+        let mut saved = HashMap::new();
+        remember_pattern_in(&mut saved, 1, pattern("a"), |_| true);
+        remember_pattern_in(&mut saved, 1, pattern("b"), |_| true);
+        assert_eq!(saved.len(), 1);
+        assert!(matches!(&saved[&1], Pattern::CaseSensitiveString(s) if s == "b"));
+    }
+
+    #[test]
+    fn the_patterns_of_tabs_that_are_gone_are_forgotten() {
+        let mut saved = HashMap::new();
+        for tab in 0..100 {
+            remember_pattern_in(&mut saved, tab, pattern("x"), |_| true);
+        }
+        assert_eq!(saved.len(), 100);
+
+        // Only tab 7 is left, and tab 200 is the one that is being saved.
+        remember_pattern_in(&mut saved, 200, pattern("y"), |id| id == 7);
+
+        let mut kept: Vec<_> = saved.keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [7, 200]);
+    }
+
+    #[test]
+    fn the_tab_being_saved_is_kept_even_if_it_is_not_known_yet() {
+        let mut saved = HashMap::new();
+        remember_pattern_in(&mut saved, 5, pattern("z"), |_| false);
+        assert!(saved.contains_key(&5));
+    }
+}

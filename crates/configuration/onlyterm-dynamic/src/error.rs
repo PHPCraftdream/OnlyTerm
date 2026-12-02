@@ -95,6 +95,12 @@ impl Error {
         });
     }
 
+    /// Without std there is no collector to look for: it is a plain warning.
+    #[cfg(not(feature = "std"))]
+    pub fn warn(message: alloc::string::String) {
+        log::warn!("{message}");
+    }
+
     #[cfg(feature = "std")]
     pub fn capture_warnings<F: FnOnce() -> T, T>(f: F) -> (T, Vec<String>) {
         let warnings = Rc::new(RefCell::new(vec![]));
@@ -185,7 +191,6 @@ impl Error {
         match options.deprecated_fields {
             UnknownFieldAction::Deny => Err(err),
             UnknownFieldAction::Warn => {
-                #[cfg(feature = "std")]
                 Self::warn(format!("{:#}", err));
                 Ok(())
             }
@@ -208,15 +213,11 @@ impl Error {
             return Ok(());
         }
 
-        #[cfg(feature = "std")]
-        {
-            let show_warning =
-                options.unknown_fields == UnknownFieldAction::Warn || errors.len() > 1;
+        let show_warning = options.unknown_fields == UnknownFieldAction::Warn || errors.len() > 1;
 
-            if show_warning {
-                for err in &errors {
-                    Self::warn(format!("{:#}", err));
-                }
+        if show_warning {
+            for err in &errors {
+                Self::warn(format!("{:#}", err));
             }
         }
 

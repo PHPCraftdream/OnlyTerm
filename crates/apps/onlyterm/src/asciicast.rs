@@ -187,6 +187,19 @@ mod win {
     use winapi::um::wincon::*;
     use winapi::um::winnls::CP_UTF8;
 
+    /// `Ok` for the non-zero result of a Win32 call that sets the last error
+    /// when it fails; otherwise the error says which call it was.
+    pub(super) fn check_win32(result: i32, what: &str) -> anyhow::Result<()> {
+        if result != 0 {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(
+                "{what} failed: {}",
+                std::io::Error::last_os_error()
+            ))
+        }
+    }
+
     pub struct WinTty {
         saved_input: u32,
         saved_output: u32,
@@ -204,17 +217,29 @@ mod win {
 
             let mut saved_input = 0;
             let mut saved_output = 0;
-            let saved_cp;
             // SAFETY: read/write are valid console handles opened from CONIN$/CONOUT$;
-            // GetConsoleMode/GetConsoleOutputCP/SetConsoleOutputCP are the documented
-            // console APIs and the out-pointers (`&mut saved_input`/`saved_output`) are
-            // valid locals. CP_UTF8 is a valid code-page constant.
-            unsafe {
-                GetConsoleMode(read.as_raw_file_descriptor() as *mut _, &mut saved_input);
-                GetConsoleMode(write.as_raw_file_descriptor() as *mut _, &mut saved_output);
-                saved_cp = GetConsoleOutputCP();
-                SetConsoleOutputCP(CP_UTF8);
-            }
+            // GetConsoleMode/GetConsoleOutputCP are the documented console APIs and
+            // the out-pointers (`&mut saved_input`/`saved_output`) are valid locals.
+            // What is to be restored is read first, and checked: nothing is changed
+            // until all of it is known, and a value that was not read is never
+            // "restored".
+            let saved_cp = unsafe {
+                check_win32(
+                    GetConsoleMode(read.as_raw_file_descriptor() as *mut _, &mut saved_input),
+                    "GetConsoleMode(CONIN$)",
+                )?;
+                check_win32(
+                    GetConsoleMode(write.as_raw_file_descriptor() as *mut _, &mut saved_output),
+                    "GetConsoleMode(CONOUT$)",
+                )?;
+                let saved_cp = GetConsoleOutputCP();
+                // Zero is how this function says that it failed.
+                check_win32(i32::from(saved_cp != 0), "GetConsoleOutputCP")?;
+                saved_cp
+            };
+            // SAFETY: SetConsoleOutputCP is the documented console API and CP_UTF8
+            // is a valid code-page constant.
+            check_win32(unsafe { SetConsoleOutputCP(CP_UTF8) }, "SetConsoleOutputCP")?;
 
             Ok(Self {
                 saved_input,
@@ -225,16 +250,27 @@ mod win {
             })
         }
 
+        /// Puts back what was there. Every step is tried even if one fails; the
+        /// first failure is what is returned.
         pub fn set_cooked(&mut self) -> anyhow::Result<()> {
             // SAFETY: SetConsoleOutputCP/SetConsoleMode are the documented console
             // APIs; the read/write handles are valid, and saved_cp/saved_input/
-            // saved_output are the mode values captured at construction time.
-            unsafe {
-                SetConsoleOutputCP(self.saved_cp);
-                SetConsoleMode(self.read.as_raw_handle() as *mut _, self.saved_input);
-                SetConsoleMode(self.write.as_raw_handle() as *mut _, self.saved_output);
-            }
-            Ok(())
+            // saved_output are the mode values captured (and checked) at
+            // construction time.
+            let results = unsafe {
+                [
+                    check_win32(SetConsoleOutputCP(self.saved_cp), "SetConsoleOutputCP"),
+                    check_win32(
+                        SetConsoleMode(self.read.as_raw_handle() as *mut _, self.saved_input),
+                        "SetConsoleMode(CONIN$)",
+                    ),
+                    check_win32(
+                        SetConsoleMode(self.write.as_raw_handle() as *mut _, self.saved_output),
+                        "SetConsoleMode(CONOUT$)",
+                    ),
+                ]
+            };
+            results.into_iter().collect()
         }
 
         pub fn set_raw(&mut self) -> anyhow::Result<()> {
@@ -244,17 +280,30 @@ mod win {
             // ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING |
             // DISABLE_NEWLINE_AUTO_RETURN for output) are all valid documented modes.
             unsafe {
-                SetConsoleMode(
-                    self.read.as_raw_file_descriptor() as *mut _,
-                    ENABLE_VIRTUAL_TERMINAL_INPUT,
-                );
-                SetConsoleMode(
-                    self.write.as_raw_file_descriptor() as *mut _,
-                    ENABLE_PROCESSED_OUTPUT
-                        | ENABLE_WRAP_AT_EOL_OUTPUT
-                        | ENABLE_VIRTUAL_TERMINAL_PROCESSING
-                        | DISABLE_NEWLINE_AUTO_RETURN,
-                );
+                check_win32(
+                    SetConsoleMode(
+                        self.read.as_raw_file_descriptor() as *mut _,
+                        ENABLE_VIRTUAL_TERMINAL_INPUT,
+                    ),
+                    "SetConsoleMode(CONIN$)",
+                )?;
+                if let Err(err) = check_win32(
+                    SetConsoleMode(
+                        self.write.as_raw_file_descriptor() as *mut _,
+                        ENABLE_PROCESSED_OUTPUT
+                            | ENABLE_WRAP_AT_EOL_OUTPUT
+                            | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                            | DISABLE_NEWLINE_AUTO_RETURN,
+                    ),
+                    "SetConsoleMode(CONOUT$)",
+                ) {
+                    // Half of a mode is worse than none: put the input back.
+                    let _ = check_win32(
+                        SetConsoleMode(self.read.as_raw_handle() as *mut _, self.saved_input),
+                        "SetConsoleMode(CONIN$)",
+                    );
+                    return Err(err);
+                }
             }
             Ok(())
         }
@@ -993,5 +1042,25 @@ mod tests {
         let err = parse_event("not json", 7).unwrap_err();
         assert!(format!("{err:#}").contains("line 7"), "{err:#}");
         assert!(parse_event(r#"[0.5,"o","x"]"#, 2).is_ok());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::win::check_win32;
+
+    #[test]
+    fn a_non_zero_result_is_success() {
+        assert!(check_win32(1, "X").is_ok());
+    }
+
+    #[test]
+    fn zero_is_an_error_that_names_the_call() {
+        let err = check_win32(0, "SetConsoleMode(CONIN$)").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("SetConsoleMode(CONIN$) failed: "),
+            "{err}"
+        );
     }
 }

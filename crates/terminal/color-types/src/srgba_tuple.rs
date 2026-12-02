@@ -1,3 +1,4 @@
+use crate::identity::{canonical_bits, same_component};
 use crate::SrgbaPixel;
 use core::hash::{Hash, Hasher};
 use core::str::FromStr;
@@ -19,7 +20,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// A pixel value encoded as SRGBA RGBA values in f32 format (range: 0.0-1.0)
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Copy, Clone, Debug, Default)]
 #[cfg_attr(feature = "use_serde", derive(Serialize, Deserialize))]
 pub struct SrgbaTuple(pub f32, pub f32, pub f32, pub f32);
 
@@ -462,12 +463,21 @@ fn apply_fixed(current: f64, amount: f64) -> f64 {
     (current + amount).max(0.)
 }
 
+impl PartialEq for SrgbaTuple {
+    fn eq(&self, other: &Self) -> bool {
+        same_component(self.0, other.0)
+            && same_component(self.1, other.1)
+            && same_component(self.2, other.2)
+            && same_component(self.3, other.3)
+    }
+}
+
 impl Hash for SrgbaTuple {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.to_ne_bytes().hash(state);
-        self.1.to_ne_bytes().hash(state);
-        self.2.to_ne_bytes().hash(state);
-        self.3.to_ne_bytes().hash(state);
+        canonical_bits(self.0).hash(state);
+        canonical_bits(self.1).hash(state);
+        canonical_bits(self.2).hash(state);
+        canonical_bits(self.3).hash(state);
     }
 }
 
@@ -715,5 +725,52 @@ mod tests {
             "contrast({}) == 2.91",
             contrast_ratio
         );
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod identity_tests {
+    use super::*;
+    use core::hash::BuildHasher;
+    use std::collections::hash_map::RandomState;
+
+    #[test]
+    fn signed_zeros_are_equal_and_hash_alike() {
+        let positive = SrgbaTuple(0.0, 0.0, 0.0, 1.0);
+        let negative = SrgbaTuple(-0.0, -0.0, 0.0, 1.0);
+        assert_eq!(positive, negative);
+
+        let state = RandomState::new();
+        assert_eq!(state.hash_one(positive), state.hash_one(negative));
+    }
+
+    #[test]
+    fn nan_is_equal_to_itself_and_hashes_alike() {
+        let a = SrgbaTuple(f32::NAN, 0.5, 0.5, 1.0);
+        let other_nan = SrgbaTuple(-f32::NAN, 0.5, 0.5, 1.0);
+        assert_eq!(a, a);
+        assert_eq!(a, other_nan);
+
+        let state = RandomState::new();
+        assert_eq!(state.hash_one(a), state.hash_one(other_nan));
+    }
+
+    #[test]
+    fn different_numbers_stay_different() {
+        assert_ne!(
+            SrgbaTuple(0.1, 0.2, 0.3, 1.0),
+            SrgbaTuple(0.1, 0.2, 0.30001, 1.0)
+        );
+        assert_ne!(
+            SrgbaTuple(f32::NAN, 0.0, 0.0, 1.0),
+            SrgbaTuple(0.0, 0.0, 0.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn a_hash_set_finds_a_color_by_an_equal_one() {
+        let mut set = std::collections::HashSet::new();
+        set.insert(SrgbaTuple(0.0, 0.5, 0.0, 1.0));
+        assert!(set.contains(&SrgbaTuple(-0.0, 0.5, -0.0, 1.0)));
     }
 }

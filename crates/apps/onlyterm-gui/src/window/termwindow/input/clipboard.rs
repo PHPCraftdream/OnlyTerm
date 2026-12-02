@@ -6,18 +6,32 @@ use onlyterm_mux::Mux;
 use std::sync::Arc;
 use window::{Clipboard, WindowOps};
 
+/// The buffers that a copy goes to. Where there is no separate primary
+/// selection (Windows has the one clipboard), asking for both is one write: a
+/// second write of the same text only opens and fills the clipboard again.
+fn clipboards_for(
+    destination: ClipboardCopyDestination,
+    has_primary_selection: bool,
+) -> &'static [Clipboard] {
+    match destination {
+        ClipboardCopyDestination::Clipboard => &[Clipboard::Clipboard],
+        ClipboardCopyDestination::PrimarySelection => &[Clipboard::PrimarySelection],
+        ClipboardCopyDestination::ClipboardAndPrimarySelection if has_primary_selection => {
+            &[Clipboard::Clipboard, Clipboard::PrimarySelection]
+        }
+        ClipboardCopyDestination::ClipboardAndPrimarySelection => &[Clipboard::Clipboard],
+    }
+}
+
 impl TermWindow {
     pub fn copy_to_clipboard(&self, clipboard: ClipboardCopyDestination, text: String) {
         let window = self.window.as_ref().unwrap();
-        match clipboard {
-            ClipboardCopyDestination::Clipboard => window.set_clipboard(Clipboard::Clipboard, text),
-            ClipboardCopyDestination::PrimarySelection => {
-                window.set_clipboard(Clipboard::PrimarySelection, text)
+        let targets = clipboards_for(clipboard, !cfg!(windows));
+        if let Some((last, rest)) = targets.split_last() {
+            for target in rest {
+                window.set_clipboard(*target, text.clone());
             }
-            ClipboardCopyDestination::ClipboardAndPrimarySelection => {
-                window.set_clipboard(Clipboard::Clipboard, text.clone());
-                window.set_clipboard(Clipboard::PrimarySelection, text);
-            }
+            window.set_clipboard(*last, text);
         }
     }
 
@@ -96,5 +110,43 @@ mod tests {
     #[test]
     fn already_trimmed_text_preserves_internal_spacing() {
         assert_eq!(trim_terminal_copy("a  b\n\tc".into()), "a  b\n\tc");
+    }
+}
+
+#[cfg(test)]
+mod clipboards_for_tests {
+    use super::*;
+
+    #[test]
+    fn one_buffer_asked_for_is_one_buffer() {
+        for primary in [false, true] {
+            assert_eq!(
+                clipboards_for(ClipboardCopyDestination::Clipboard, primary),
+                &[Clipboard::Clipboard]
+            );
+            assert_eq!(
+                clipboards_for(ClipboardCopyDestination::PrimarySelection, primary),
+                &[Clipboard::PrimarySelection]
+            );
+        }
+    }
+
+    #[test]
+    fn both_buffers_are_two_writes_where_they_differ() {
+        assert_eq!(
+            clipboards_for(ClipboardCopyDestination::ClipboardAndPrimarySelection, true),
+            &[Clipboard::Clipboard, Clipboard::PrimarySelection]
+        );
+    }
+
+    #[test]
+    fn both_buffers_are_one_write_where_they_are_the_same() {
+        assert_eq!(
+            clipboards_for(
+                ClipboardCopyDestination::ClipboardAndPrimarySelection,
+                false
+            ),
+            &[Clipboard::Clipboard]
+        );
     }
 }

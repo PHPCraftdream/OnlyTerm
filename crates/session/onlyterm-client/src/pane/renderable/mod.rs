@@ -19,6 +19,7 @@ use termwiz::surface::{SequenceNo, SEQ_ZERO};
 use url::Url;
 
 mod hydrate;
+mod sent_inputs;
 mod state;
 
 pub(crate) use hydrate::hydrate_lines;
@@ -93,6 +94,7 @@ pub struct RenderableInner {
     pub last_recv_time: Instant,
     last_late_dirty: Instant,
     last_input_rtt: u64,
+    sent_inputs: sent_inputs::SentInputs,
 
     pub input_serial: InputSerial,
 }
@@ -128,6 +130,7 @@ impl RenderableInner {
             last_recv_time: now,
             last_late_dirty: now,
             last_input_rtt: 0,
+            sent_inputs: Default::default(),
             input_serial: InputSerial::empty(),
             seqno: SEQ_ZERO,
             // Seeded far above any plausible real terminal seqno so it can
@@ -331,6 +334,14 @@ impl RenderableInner {
         self.cursor_position.y += lines.len().saturating_sub(1) as StableRowIndex;
     }
 
+    /// Takes the serial for an input that is about to be sent, and notes when.
+    pub fn next_input_serial(&mut self) -> InputSerial {
+        let serial = InputSerial::next();
+        self.input_serial = serial;
+        self.sent_inputs.sent(serial, Instant::now());
+        serial
+    }
+
     pub fn update_last_send(&mut self) {
         self.last_send_time = Instant::now();
         self.poll_interval = BASE_POLL_INTERVAL;
@@ -363,8 +374,11 @@ impl RenderableInner {
 
         // Keep track of the approximate round trip time by recording how
         // long it took for this response to come back
-        if let Some(serial) = delta.input_serial {
-            self.last_input_rtt = serial.elapsed_millis();
+        if let Some(rtt) = delta
+            .input_serial
+            .and_then(|serial| self.sent_inputs.answered(serial, Instant::now()))
+        {
+            self.last_input_rtt = rtt;
         }
 
         // When it comes to updating the cursor position, if the update was tagged

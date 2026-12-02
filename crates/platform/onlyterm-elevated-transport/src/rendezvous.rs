@@ -1,4 +1,5 @@
 use crate::bridge::spawn_bridge_to_local_stream;
+use crate::deadline::Deadline;
 use crate::peer::verify_peer_process;
 use anyhow::Context;
 use std::net::{TcpListener, TcpStream};
@@ -13,6 +14,17 @@ use tungstenite::protocol::WebSocket;
 /// handshake. Checked by the server (the GUI process) before completing
 /// the handshake -- see `TokenCallback::on_request`.
 pub(crate) const TOKEN_HEADER: &str = "X-OnlyTerm-Token";
+
+/// The most that the handshake of one connection may take. A peer that sends
+/// a byte now and then must not hold up the accept loop for the whole wait.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether two byte strings are equal, in a time that depends on their length
+/// and not on where they first differ. The lengths are not a secret here: the
+/// token has a fixed, public length.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
 
 /// Base58 alphabet (Bitcoin/IPFS convention): the 58 alphanumeric
 /// characters with the visually-ambiguous `0`/`O`/`I`/`l` removed. Only
@@ -141,7 +153,7 @@ impl RendezvousListener {
             match self.listener.accept() {
                 Ok((stream, _addr)) => match self
                     .check_peer(&stream)
-                    .and_then(|()| self.complete_handshake(stream))
+                    .and_then(|()| self.complete_handshake(stream, deadline))
                 {
                     Ok(ws) => return spawn_bridge_to_local_stream(ws),
                     Err(err) => {
@@ -168,7 +180,14 @@ impl RendezvousListener {
         }
     }
 
-    fn complete_handshake(&self, stream: TcpStream) -> anyhow::Result<WebSocket<TcpStream>> {
+    /// The handshake is over by `deadline` and, whatever that is, within
+    /// `HANDSHAKE_TIMEOUT` of its start: the timeouts of the calls below do
+    /// not add up to a limit on the whole.
+    fn complete_handshake(
+        &self,
+        stream: TcpStream,
+        deadline: Instant,
+    ) -> anyhow::Result<WebSocket<TcpStream>> {
         // The handshake itself is done with blocking I/O (simpler, and
         // this whole function already runs on a dedicated background
         // thread); only the outer accept-loop above needs non-blocking
@@ -181,12 +200,21 @@ impl RendezvousListener {
         // connection, or simply a bug on either side) -- bound it, so a
         // broken handshake fails fast with a clear error instead of
         // wedging this accept loop (and the caller waiting on it) forever.
+        // The time that is left, up to HANDSHAKE_TIMEOUT: a read that is blocked
+        // with nothing arriving ends by this, and one that is fed by the peer
+        // is cut off by the deadline below.
+        let limit = deadline.min(Instant::now() + HANDSHAKE_TIMEOUT);
+        let left = limit
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(left))
             .context("setting rendezvous handshake read timeout")?;
         stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
+            .set_write_timeout(Some(left))
             .context("setting rendezvous handshake write timeout")?;
+        let _limit = Deadline::start(&stream, limit)
+            .context("limiting the time of the rendezvous handshake")?;
         tungstenite::accept_hdr(
             stream,
             TokenCallback {
@@ -207,11 +235,8 @@ impl Callback for TokenCallback {
         request: &HandshakeRequest,
         response: HandshakeResponse,
     ) -> Result<HandshakeResponse, ErrorResponse> {
-        let got = request
-            .headers()
-            .get(TOKEN_HEADER)
-            .and_then(|v| v.to_str().ok());
-        if got == Some(self.expected.as_str()) {
+        let got = request.headers().get(TOKEN_HEADER);
+        if got.is_some_and(|got| constant_time_eq(got.as_bytes(), self.expected.as_bytes())) {
             Ok(response)
         } else {
             log::warn!("elevated tab rendezvous: connection attempt with missing/wrong token");
@@ -267,7 +292,36 @@ pub fn connect_and_bridge_to(
             .parse()
             .context("rendezvous token is not a valid header value")?,
     );
-    let (ws, _response) = tungstenite::client::client(request, stream)
-        .map_err(|e| anyhow::anyhow!("WebSocket client handshake failed: {e}"))?;
+    let (ws, _response) = {
+        let _limit = Deadline::start(&stream, Instant::now() + HANDSHAKE_TIMEOUT)
+            .context("limiting the time of the rendezvous client handshake")?;
+        tungstenite::client::client(request, stream)
+            .map_err(|e| anyhow::anyhow!("WebSocket client handshake failed: {e}"))?
+    };
     spawn_bridge_to_local_stream(ws)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn equal_strings_are_equal() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"abc", b"abc"));
+    }
+
+    #[test]
+    fn a_difference_anywhere_is_found() {
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"xbc"));
+        assert!(!constant_time_eq(b"abc", b"aXc"));
+    }
+
+    #[test]
+    fn strings_of_different_lengths_differ() {
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(!constant_time_eq(b"ab", b"abc"));
+        assert!(!constant_time_eq(b"", b"a"));
+    }
 }

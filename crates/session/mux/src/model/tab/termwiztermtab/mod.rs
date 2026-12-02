@@ -14,7 +14,34 @@ use crate::window::WindowId;
 use crate::Mux;
 use anyhow::bail;
 use async_trait::async_trait;
-use crossbeam::channel::{unbounded as channel, Receiver, Sender};
+use crossbeam::channel::{bounded, Receiver, Sender, TrySendError};
+
+/// How many input events wait for the function that reads them. A tab whose
+/// function does not read input at all (the window of an error) must not keep
+/// every key and mouse move that it is given.
+const INPUT_QUEUE_CAPACITY: usize = 1024;
+
+fn channel<T>() -> (Sender<T>, Receiver<T>) {
+    bounded(INPUT_QUEUE_CAPACITY)
+}
+
+/// The reader of the events is gone.
+#[derive(Debug, PartialEq, Eq)]
+struct NobodyReads;
+
+/// Hands `event` to the reader. When the queue is full the event is dropped
+/// (nobody has taken one for a long time): an error is only for a reader that
+/// is gone.
+fn offer<T>(tx: &Sender<T>, event: T) -> Result<(), NobodyReads> {
+    match tx.try_send(event) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => {
+            log::trace!("input of a tab that does not read it is dropped");
+            Ok(())
+        }
+        Err(TrySendError::Disconnected(_)) => Err(NobodyReads),
+    }
+}
 use filedescriptor::{FileDescriptor, Pipe};
 use onlyterm_config::keyassignment::ScrollbackEraseMode;
 use onlyterm_rangeset::RangeSet;
@@ -184,8 +211,7 @@ impl Pane for TermWizTerminalPane {
 
     fn send_paste(&self, text: &str) -> anyhow::Result<()> {
         let paste = InputEvent::Paste(text.to_string());
-        self.input_tx.send(paste)?;
-        Ok(())
+        offer(&self.input_tx, paste).map_err(|_| anyhow::anyhow!("the tab no longer reads input"))
     }
 
     fn reader(&self) -> anyhow::Result<Option<Box<dyn std::io::Read + Send>>> {
@@ -200,10 +226,14 @@ impl Pane for TermWizTerminalPane {
     }
 
     fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
-        self.input_tx.send(InputEvent::Resized {
-            rows: size.rows,
-            cols: size.cols,
-        })?;
+        offer(
+            &self.input_tx,
+            InputEvent::Resized {
+                rows: size.rows,
+                cols: size.cols,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("the tab no longer reads input"))?;
 
         self.terminal.lock().resize(size);
 
@@ -215,9 +245,9 @@ impl Pane for TermWizTerminalPane {
             key,
             modifiers: modifiers.remove_positional_mods(),
         });
-        if let Err(e) = self.input_tx.send(event) {
+        if offer(&self.input_tx, event).is_err() {
             *self.dead.lock() = true;
-            return Err(e.into());
+            anyhow::bail!("the tab no longer reads input");
         }
         Ok(())
     }
@@ -247,9 +277,9 @@ impl Pane for TermWizTerminalPane {
             mouse_buttons,
             modifiers: event.modifiers,
         });
-        if let Err(e) = self.input_tx.send(event) {
+        if offer(&self.input_tx, event).is_err() {
             *self.dead.lock() = true;
-            return Err(e.into());
+            anyhow::bail!("the tab no longer reads input");
         }
         Ok(())
     }

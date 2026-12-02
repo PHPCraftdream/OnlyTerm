@@ -409,3 +409,86 @@ fn device_attr() {
     );
     assert_eq!(encode(&res), "\x1b[?63;1;2;4;6;9;15;22c");
 }
+
+#[test]
+fn ansi_and_dec_mode_requests_are_written_apart() {
+    for (params, expected, mode) in [
+        (
+            vec![CsiParam::Integer(4), CsiParam::P(b'$')],
+            "\x1b[4$p",
+            Mode::QueryMode(TerminalMode::Code(TerminalModeCode::Insert)),
+        ),
+        (
+            vec![CsiParam::P(b'?'), CsiParam::Integer(4), CsiParam::P(b'$')],
+            "\x1b[?4$p",
+            Mode::QueryDecPrivateMode(DecPrivateMode::Code(DecPrivateModeCode::SmoothScroll)),
+        ),
+        (
+            vec![CsiParam::Integer(9999), CsiParam::P(b'$')],
+            "\x1b[9999$p",
+            Mode::QueryMode(TerminalMode::Unspecified(9999)),
+        ),
+    ] {
+        let res: Vec<_> = CSI::parse(&params, false, 'p').collect();
+        assert_eq!(res, vec![CSI::Mode(mode)]);
+        assert_eq!(encode(&res), expected);
+    }
+}
+
+#[test]
+fn a_request_for_terminal_parameters_is_written_as_the_request() {
+    for (param, expected) in [(0, "\x1b[0x"), (1, "\x1b[1x")] {
+        let res: Vec<_> = CSI::parse(&[CsiParam::Integer(param)], false, 'x').collect();
+        assert_eq!(
+            res,
+            vec![CSI::Device(Box::new(Device::RequestTerminalParameters(
+                param
+            )))]
+        );
+        assert_eq!(encode(&res), expected);
+    }
+}
+
+#[test]
+fn sgr_mouse_reports_tell_presses_from_releases_for_every_button() {
+    let report = |button: MouseButton| {
+        MouseReport::SGR1006 {
+            x: 3,
+            y: 4,
+            button,
+            modifiers: Modifiers::NONE,
+        }
+        .to_string()
+    };
+    for (button, expected) in [
+        (MouseButton::Button1Press, "<0;3;4M"),
+        (MouseButton::Button1Release, "<0;3;4m"),
+        (MouseButton::Button3Press, "<2;3;4M"),
+        (MouseButton::Button3Release, "<2;3;4m"),
+        (MouseButton::Button4Press, "<64;3;4M"),
+        (MouseButton::Button4Release, "<64;3;4m"),
+        (MouseButton::Button5Press, "<65;3;4M"),
+        (MouseButton::Button5Release, "<65;3;4m"),
+        // Horizontal scroll.
+        (MouseButton::Button6Press, "<66;3;4M"),
+        (MouseButton::Button6Release, "<66;3;4m"),
+        (MouseButton::Button7Press, "<67;3;4M"),
+        (MouseButton::Button7Release, "<67;3;4m"),
+        (MouseButton::Button1Drag, "<32;3;4M"),
+        (MouseButton::None, "<35;3;4M"),
+    ] {
+        assert_eq!(report(button.clone()), expected, "{button:?}");
+    }
+}
+
+#[test]
+fn sgr_pixel_mouse_reports_use_the_same_codes_and_trailers() {
+    let pixels = MouseReport::SGR1016 {
+        x_pixels: 30,
+        y_pixels: 40,
+        button: MouseButton::Button6Press,
+        modifiers: Modifiers::SHIFT | Modifiers::CTRL,
+    };
+    // 66 + shift (4) + ctrl (16).
+    assert_eq!(pixels.to_string(), "<86;30;40M");
+}

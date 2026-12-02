@@ -48,6 +48,13 @@ fn wide_string(s: &str) -> Vec<u16> {
 /// before a `"` is doubled and the quote gets one more backslash. The run
 /// before the closing quote is doubled too, otherwise `C:\dir\` would swallow
 /// it.
+/// The process that may connect to the rendezvous: the one that was started,
+/// by the id that `GetProcessId` gave for it. Zero is how that call says that it
+/// failed, and is no process.
+fn peer_to_expect(child_pid: u32) -> Option<u32> {
+    (child_pid != 0).then_some(child_pid)
+}
+
 fn quote_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         return arg.to_string();
@@ -271,10 +278,11 @@ pub fn spawn_elevated_single_pane(
     // command line, where other processes of this user can read it.
     // SAFETY: h_process is a valid process handle returned by ShellExecuteExW.
     let child_pid = unsafe { winapi::um::processthreadsapi::GetProcessId(h_process) };
-    if child_pid != 0 {
-        listener.expect_peer_process(child_pid);
-    } else {
-        log::warn!("spawn_elevated_single_pane: could not read the pid of the elevated process");
+    match peer_to_expect(child_pid) {
+        Some(pid) => listener.expect_peer_process(pid),
+        None => {
+            log::warn!("spawn_elevated_single_pane: could not read the pid of the elevated process")
+        }
     }
 
     // Build the child_exited closure for RendezvousListener::accept.
@@ -307,6 +315,21 @@ pub fn spawn_elevated_single_pane(
     unsafe { CloseHandle(h_process) };
 
     ElevatedSinglePaneResult::Success(stream)
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::peer_to_expect;
+
+    #[test]
+    fn the_started_process_is_the_one_to_expect() {
+        assert_eq!(peer_to_expect(4242), Some(4242));
+    }
+
+    #[test]
+    fn a_pid_that_could_not_be_read_is_no_process() {
+        assert_eq!(peer_to_expect(0), None);
+    }
 }
 
 #[cfg(test)]

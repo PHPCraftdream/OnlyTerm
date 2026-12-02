@@ -292,34 +292,31 @@ impl crate::TermWindow {
         // invalidate the viewport when the next frame is due
         if self.focused.is_some() {
             if let Some(next_due) = *self.has_animation.borrow() {
-                let prior = self.scheduled_animation.borrow_mut().take();
-                match prior {
-                    Some(prior) if prior <= next_due => {
-                        // Already due before that time
-                    }
-                    _ => {
-                        self.scheduled_animation.borrow_mut().replace(next_due);
-                        let window = self.window.clone().unwrap();
-                        onlyterm_promise::spawn::spawn(async move {
-                            Timer::at(next_due).await;
-                            let win = window.clone();
-                            window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
-                                tw.scheduled_animation.borrow_mut().take();
-                                if tw.tab_bar.next_progress_frame_due().is_some() {
-                                    // Deliberately NOT the coalesced entry
-                                    // point: this timer already fires at
-                                    // INDETERMINATE_SPINNER_INTERVAL, which is
-                                    // the same 100ms as
-                                    // TITLE_UPDATE_MIN_INTERVAL, so gating it
-                                    // would drop spinner frames rather than
-                                    // save any work.
-                                    tw.update_title_post_status();
-                                }
-                                win.invalidate();
-                            })));
-                        })
-                        .detach();
-                    }
+                // A timer that is pending and due at or before that time stays.
+                if self.scheduled_animation.borrow_mut().request(next_due) {
+                    let window = self.window.clone().unwrap();
+                    onlyterm_promise::spawn::spawn(async move {
+                        Timer::at(next_due).await;
+                        let win = window.clone();
+                        window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
+                            // A timer that a sooner one has replaced is stale.
+                            if !tw.scheduled_animation.borrow_mut().fired(next_due) {
+                                return;
+                            }
+                            if tw.tab_bar.next_progress_frame_due().is_some() {
+                                // Deliberately NOT the coalesced entry
+                                // point: this timer already fires at
+                                // INDETERMINATE_SPINNER_INTERVAL, which is
+                                // the same 100ms as
+                                // TITLE_UPDATE_MIN_INTERVAL, so gating it
+                                // would drop spinner frames rather than
+                                // save any work.
+                                tw.update_title_post_status();
+                            }
+                            win.invalidate();
+                        })));
+                    })
+                    .detach();
                 }
             }
         }

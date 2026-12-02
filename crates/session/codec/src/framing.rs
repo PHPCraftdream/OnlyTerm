@@ -37,6 +37,28 @@ pub(crate) const COMPRESSED_MASK: u64 = 1 << 63;
 /// anything above this size turns that into a clean error instead.
 pub(crate) const MAX_PDU_SIZE: usize = 256 * 1024 * 1024;
 
+/// The length of the data of a frame, from the length the peer declared.
+///
+/// It is worked out in `u64` and checked against `MAX_PDU_SIZE` before it
+/// becomes a `usize`: where `usize` is 32 bits wide, a declared length of
+/// 2^32 + 5 would otherwise turn into 5 and pass for a small frame.
+fn data_len_of(len: u64, ident: u64, serial: u64) -> Result<usize, String> {
+    let header = (encoded_length(ident) + encoded_length(serial)) as u64;
+    let data_len = len.checked_sub(header).ok_or_else(|| {
+        format!(
+            "sizes don't make sense: len:{len} serial:{serial} (enc={}) ident:{ident} (enc={})",
+            encoded_length(serial),
+            encoded_length(ident)
+        )
+    })?;
+    match usize::try_from(data_len) {
+        Ok(data_len) if data_len <= MAX_PDU_SIZE => Ok(data_len),
+        _ => Err(format!(
+            "PDU data length {data_len} exceeds the maximum of {MAX_PDU_SIZE} bytes"
+        )),
+    }
+}
+
 pub(crate) fn encode_raw_as_vec(
     ident: u64,
     serial: u64,
@@ -176,26 +198,8 @@ pub(crate) async fn decode_raw_async<R: Unpin + AsyncRead + std::fmt::Debug>(
     let ident = read_u64_async(r)
         .await
         .context("decode_raw_async failed to read PDU ident")?;
-    let data_len =
-        match (len as usize).overflowing_sub(encoded_length(ident) + encoded_length(serial)) {
-            (_, true) => {
-                return Err(CorruptResponse(format!(
-                    "decode_raw_async: sizes don't make sense: \
-                    len:{len} serial:{serial} (enc={}) ident:{ident} (enc={})",
-                    encoded_length(serial),
-                    encoded_length(ident)
-                ))
-                .into());
-            }
-            (data_len, false) => data_len,
-        };
-
-    if data_len > MAX_PDU_SIZE {
-        return Err(CorruptResponse(format!(
-            "decode_raw_async: PDU data length {data_len} exceeds the maximum of {MAX_PDU_SIZE} bytes"
-        ))
-        .into());
-    }
+    let data_len = data_len_of(len, ident, serial)
+        .map_err(|why| CorruptResponse(format!("decode_raw_async: {why}")))?;
 
     if is_compressed {
         metrics::histogram!("pdu.decode.compressed.size").record(data_len as f64);
@@ -231,27 +235,7 @@ pub(crate) fn decode_raw<R: std::io::Read>(mut r: R) -> anyhow::Result<Decoded> 
     let serial = read_u64(r.by_ref()).context("reading PDU serial")?;
     let ident = read_u64(r.by_ref()).context("reading PDU ident")?;
     let data_len =
-        match (len as usize).overflowing_sub(encoded_length(ident) + encoded_length(serial)) {
-            (_, true) => {
-                anyhow::bail!(
-                    "sizes don't make sense: len:{} serial:{} (enc={}) ident:{} (enc={})",
-                    len,
-                    serial,
-                    encoded_length(serial),
-                    ident,
-                    encoded_length(ident)
-                );
-            }
-            (data_len, false) => data_len,
-        };
-
-    if data_len > MAX_PDU_SIZE {
-        anyhow::bail!(
-            "decode_raw: PDU data length {} exceeds the maximum of {} bytes",
-            data_len,
-            MAX_PDU_SIZE
-        );
-    }
+        data_len_of(len, ident, serial).map_err(|why| anyhow::anyhow!("decode_raw: {why}"))?;
 
     if is_compressed {
         metrics::histogram!("pdu.decode.compressed.size").record(data_len as f64);
@@ -300,5 +284,67 @@ pub(crate) fn deserialize<T: serde::de::DeserializeOwned, R: std::io::Read>(
     } else {
         let mut decode = varbincode::Deserializer::new(&mut r);
         serde::Deserialize::deserialize(&mut decode).map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADER: u64 = 2;
+
+    #[test]
+    fn a_length_above_u32_max_is_too_large_not_truncated() {
+        // Cut to 32 bits, each of these is a small length (5, 0, MAX_PDU_SIZE).
+        for len in [
+            (1u64 << 32) + 5 + HEADER,
+            (1u64 << 32) + HEADER,
+            (1u64 << 32) + MAX_PDU_SIZE as u64 + HEADER,
+            u64::from(u32::MAX) + 1 + HEADER,
+            !COMPRESSED_MASK,
+        ] {
+            let why = data_len_of(len, 1, 0).unwrap_err();
+            assert!(why.contains("exceeds the maximum"), "{len}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_length_smaller_than_its_header_is_refused() {
+        for len in [0, 1, HEADER - 1] {
+            let why = data_len_of(len, 1, 0).unwrap_err();
+            assert!(why.contains("sizes don't make sense"), "{len}: {why}");
+        }
+    }
+
+    #[test]
+    fn the_limit_itself_is_allowed_and_one_more_is_not() {
+        let max = MAX_PDU_SIZE as u64;
+        assert_eq!(data_len_of(max + HEADER, 1, 0), Ok(MAX_PDU_SIZE));
+        assert!(data_len_of(max + HEADER + 1, 1, 0).is_err());
+        assert_eq!(data_len_of(HEADER, 1, 0), Ok(0));
+    }
+
+    #[test]
+    fn the_header_is_as_long_as_the_numbers_in_it_are() {
+        // 300 takes two bytes in leb128, so the header is three bytes here.
+        assert_eq!(data_len_of(10, 300, 0), Ok(7));
+        assert_eq!(data_len_of(10, 300, 300), Ok(6));
+    }
+
+    #[test]
+    fn both_decoders_refuse_a_length_above_u32_max_before_reading_data() {
+        let mut frame = Vec::new();
+        leb128::write::unsigned(&mut frame, (1u64 << 32) + 5 + HEADER).unwrap();
+        leb128::write::unsigned(&mut frame, 0).unwrap();
+        leb128::write::unsigned(&mut frame, 1).unwrap();
+
+        let err = decode_raw(frame.as_slice()).unwrap_err().to_string();
+        assert!(err.contains("exceeds the maximum"), "{err}");
+
+        let mut cursor = smol::io::Cursor::new(frame);
+        let err = smol::block_on(decode_raw_async(&mut cursor, None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds the maximum"), "{err}");
     }
 }

@@ -139,3 +139,23 @@ fn only_types_that_own_their_handle_are_accepted() {
     assert!(!accepted!(Borrowed), "IntoRawHandle alone is not ownership");
     assert!(!accepted!(RawHandle), "a bare HANDLE is not ownership");
 }
+
+#[test]
+fn a_socket_is_asked_a_socket_and_a_file_is_not() {
+    let (a, _b) = crate::socketpair().unwrap();
+    assert!(a.is_socket());
+    assert!(a.try_as_socket().is_some());
+
+    let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    let file = FileDescriptor::new(file);
+    assert!(!file.is_socket());
+    assert!(file.try_as_socket().is_none());
+}
+
+#[test]
+fn a_pipe_is_not_a_socket() {
+    let pipe = crate::Pipe::new().unwrap();
+    assert!(!pipe.read.is_socket());
+    assert!(!pipe.write.is_socket());
+    assert!(pipe.read.try_as_socket().is_none());
+}

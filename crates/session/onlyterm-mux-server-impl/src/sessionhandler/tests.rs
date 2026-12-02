@@ -105,7 +105,7 @@ fn test_pdu_policy_elevated_allowlist_allows_only_allowed_pdus() {
                 key: termwiz::input::KeyCode::Char('a'),
                 modifiers: termwiz::input::Modifiers::NONE,
             },
-            input_serial: onlyterm_codec::InputSerial::now(),
+            input_serial: onlyterm_codec::InputSerial::next(),
         }))
     );
     assert!(

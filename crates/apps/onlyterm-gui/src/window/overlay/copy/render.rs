@@ -105,7 +105,7 @@ impl CopyRenderable {
         self.by_line.clear();
         self.result_pos.take();
 
-        SAVED_PATTERN.lock().insert(self.tab_id, self.get_pattern());
+        remember_pattern(self.tab_id, self.get_pattern());
 
         let bar_pos = self.compute_search_row();
         self.dirty_results.add(bar_pos);

@@ -21,8 +21,8 @@ use onlyterm_rangeset::RangeSet;
 use onlyterm_ratelim::RateLimiter;
 use onlyterm_term::color::ColorPalette;
 use onlyterm_term::{
-    Alert, Clipboard, KeyCode, KeyModifiers, Line, MouseEvent, Progress, StableRowIndex,
-    TerminalConfiguration, TerminalSize,
+    Alert, Clipboard, ClipboardSelection, KeyCode, KeyModifiers, Line, MouseEvent, Progress,
+    StableRowIndex, TerminalConfiguration, TerminalSize,
 };
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use std::cell::RefCell;
@@ -184,19 +184,18 @@ impl ClientPane {
             }) => match self.clipboard.lock().as_ref() {
                 Some(clip) => {
                     log::debug!(
-                        "Pdu::SetClipboard pane={} remote={} {:?} ({} bytes)",
+                        "Pdu::SetClipboard pane={} remote={} {}",
                         self.local_pane_id,
                         self.remote_pane_id,
-                        selection,
-                        clipboard.as_ref().map_or(0, |text| text.len())
+                        describe_clipboard(selection, clipboard.as_deref())
                     );
                     clip.set_contents(selection, clipboard)?;
                 }
                 None => {
                     // The contents are the user's: log only how much there was.
                     log::error!(
-                        "ClientPane: Ignoring SetClipboard request ({} bytes)",
-                        clipboard.as_ref().map_or(0, |text| text.len())
+                        "ClientPane: Ignoring SetClipboard request ({})",
+                        describe_clipboard(selection, clipboard.as_deref())
                     );
                 }
             },
@@ -504,8 +503,7 @@ impl Pane for ClientPane {
         {
             let renderable = self.renderable.lock();
             let mut inner = renderable.inner.borrow_mut();
-            inner.input_serial = InputSerial::now();
-            input_serial = inner.input_serial;
+            input_serial = inner.next_input_serial();
             inner.predict_from_key_event(key, mods);
         }
         let client = Arc::clone(&self.client);
@@ -735,5 +733,30 @@ impl std::io::Write for PaneWriter {
 
     fn flush(&mut self) -> Result<(), std::io::Error> {
         Ok(())
+    }
+}
+
+/// What the log says about a clipboard that arrived: which one and how much,
+/// never what is in it.
+fn describe_clipboard(selection: ClipboardSelection, text: Option<&str>) -> String {
+    format!("{:?}, {} bytes", selection, text.map_or(0, str::len))
+}
+
+#[cfg(test)]
+mod clipboard_log_tests {
+    use super::*;
+
+    #[test]
+    fn the_text_of_a_clipboard_is_not_logged_but_its_size_is() {
+        let secret = "hunter2-Ж";
+        let line = describe_clipboard(ClipboardSelection::Clipboard, Some(secret));
+        assert!(!line.contains("hunter2") && !line.contains('Ж'), "{line}");
+        assert!(line.contains(&format!("{} bytes", secret.len())), "{line}");
+        assert!(line.contains("Clipboard"), "{line}");
+    }
+
+    #[test]
+    fn an_empty_clipboard_has_no_bytes() {
+        assert!(describe_clipboard(ClipboardSelection::PrimarySelection, None).contains("0 bytes"));
     }
 }

@@ -41,16 +41,18 @@ pub struct Asset {
 const RELEASES_URL: &str =
     "https://api.github.com/repos/PHPCraftdream/OnlyTerm/releases?per_page=30";
 
+/// What GitHub is told about the program that asks: its name, and no more.
+/// GitHub wants a `User-Agent`, but not the version, which is the one thing about
+/// this machine that the request would otherwise carry.
+const USER_AGENT: &str = "OnlyTerm-update-check";
+
 fn get_github_releases(uri: &str) -> anyhow::Result<Vec<Release>> {
     let uri = Uri::try_from(uri)?;
 
     let mut body = Vec::new();
     let response = Request::new(&uri)
         .version(HttpVersion::Http10)
-        .header(
-            "User-Agent",
-            &format!("OnlyTerm/OnlyTerm-{}", onlyterm_version()),
-        )
+        .header("User-Agent", USER_AGENT)
         .send(&mut body)
         .map_err(|e| anyhow!("failed to query github releases: {}", e))?;
 
@@ -327,5 +329,20 @@ mod tests {
         let cached: Release = serde_json::from_str(old).unwrap();
         assert!(!cached.draft);
         assert_eq!(cached.body.as_deref(), Some("notes"));
+    }
+}
+
+#[cfg(test)]
+mod user_agent_tests {
+    use super::USER_AGENT;
+
+    #[test]
+    fn the_user_agent_has_no_version_in_it() {
+        assert!(
+            !USER_AGENT.chars().any(|c| c.is_ascii_digit()),
+            "{USER_AGENT}"
+        );
+        assert!(!USER_AGENT.contains(env!("CARGO_PKG_VERSION")));
+        assert!(!USER_AGENT.is_empty());
     }
 }

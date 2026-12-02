@@ -1,7 +1,7 @@
 use crate::{Child, ChildKiller, ExitStatus};
 use anyhow::Context as _;
 use std::io::{Error as IoError, Result as IoResult};
-use std::os::windows::io::{AsRawHandle, RawHandle};
+use std::os::windows::io::AsRawHandle;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -85,7 +85,13 @@ fn job_object_required() -> bool {
 pub struct WinChild {
     proc: Mutex<OwnedHandle>,
     job: SharedJobHandle,
+    /// The one thread that waits for the process to exit, once the child has
+    /// been polled as a future; it wakes whoever polled last.
+    exit_waiter: Option<ExitWaiter>,
 }
+
+/// Where the waiter thread finds the waker to wake.
+type ExitWaiter = Arc<Mutex<Option<std::task::Waker>>>;
 
 impl WinChild {
     fn is_complete(&mut self) -> IoResult<Option<ExitStatus>> {
@@ -285,27 +291,93 @@ impl std::future::Future for WinChild {
             Ok(Some(status)) => Poll::Ready(Ok(status)),
             Err(err) => Poll::Ready(Err(err).context("Failed to retrieve process exit status")),
             Ok(None) => {
-                struct PassRawHandleToWaiterThread(pub RawHandle);
-                // SAFETY: `RawHandle` is a process-global Windows handle with no
-                // thread affinity. The handle was obtained via `try_clone`
-                // (DuplicateHandle), so it is independently owned and safe to send
-                // to the waiter thread.
-                unsafe impl Send for PassRawHandleToWaiterThread {}
-
-                let proc = self.proc.lock().unwrap().try_clone()?;
-                let handle = PassRawHandleToWaiterThread(proc.as_raw_handle());
-
-                let waker = cx.waker().clone();
-                std::thread::spawn(move || {
-                    let _ = &handle;
-                    // SAFETY: `handle.0` is a duplicated, valid process handle.
-                    unsafe {
-                        WaitForSingleObject(handle.0 as _, INFINITE);
+                match &self.exit_waiter {
+                    // The thread is there already: only who it wakes changes.
+                    Some(slot) => *slot.lock().unwrap() = Some(cx.waker().clone()),
+                    None => {
+                        let slot: ExitWaiter = Arc::new(Mutex::new(Some(cx.waker().clone())));
+                        // The thread owns this copy of the handle and keeps it
+                        // open until the wait is over (`OwnedHandle` is `Send`).
+                        let proc = self.proc.lock().unwrap().try_clone()?;
+                        let waiter = Arc::clone(&slot);
+                        std::thread::spawn(move || {
+                            // SAFETY: `proc` is a duplicated, valid process handle
+                            // that this thread owns, so it is open for the whole
+                            // of the wait.
+                            unsafe {
+                                WaitForSingleObject(proc.as_raw_handle() as _, INFINITE);
+                            }
+                            if let Some(waker) = waiter.lock().unwrap().take() {
+                                waker.wake();
+                            }
+                        });
+                        self.exit_waiter = Some(slot);
                     }
-                    waker.wake();
-                });
+                }
                 Poll::Pending
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod waiter_tests {
+    use super::*;
+    use std::future::Future;
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+    use std::process::{Command, Stdio};
+
+    fn child_of(command: &mut Command) -> WinChild {
+        let child = command.spawn().expect("spawning the test child");
+        // SAFETY: the handle of a std `Child` is a process handle that is
+        // owned by it; `into_raw_handle` gives that ownership up.
+        let proc = unsafe { OwnedHandle::from_raw_handle(child.into_raw_handle()) };
+        WinChild {
+            proc: Mutex::new(proc),
+            job: Arc::new(Mutex::new(JobState::new(None))),
+            exit_waiter: None,
+        }
+    }
+
+    /// The wait for a process that runs for a second costs two polls: one that
+    /// finds it running, and the one that its exit wakes. A waiter that waits
+    /// on a handle that is already closed wakes at once, and the future is
+    /// polled again and again (a thread each time) until the process is over.
+    #[test]
+    fn waiting_for_a_child_is_two_polls_not_a_spin() {
+        let mut child = child_of(
+            Command::new("ping")
+                .args(["-n", "2", "127.0.0.1"])
+                .stdout(Stdio::null()),
+        );
+
+        let mut polls = 0u32;
+        let status = futures::executor::block_on(futures::future::poll_fn(|cx| {
+            polls += 1;
+            Pin::new(&mut child).poll(cx)
+        }));
+
+        assert!(status.is_ok(), "{status:?}");
+        assert!(polls <= 4, "the child was polled {polls} times");
+    }
+
+    #[test]
+    fn polling_again_before_the_exit_starts_no_second_thread() {
+        let mut child = child_of(
+            Command::new("ping")
+                .args(["-n", "2", "127.0.0.1"])
+                .stdout(Stdio::null()),
+        );
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(Pin::new(&mut child).poll(&mut cx).is_pending());
+        let first = child.exit_waiter.as_ref().map(Arc::as_ptr);
+        assert!(Pin::new(&mut child).poll(&mut cx).is_pending());
+        let second = child.exit_waiter.as_ref().map(Arc::as_ptr);
+
+        assert!(first.is_some());
+        assert_eq!(first, second, "the same waiter serves both polls");
+        let _ = child.wait();
     }
 }

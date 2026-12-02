@@ -1,6 +1,8 @@
 use crate::attributes::CellAttributes;
 use crate::unicode::{UnicodeVersion, grapheme_column_width};
 use alloc::boxed::Box;
+#[cfg(feature = "use_serde")]
+use alloc::string::String;
 use alloc::vec::Vec;
 use onlyterm_char_props::emoji::Presentation;
 #[cfg(feature = "use_serde")]

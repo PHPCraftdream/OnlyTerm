@@ -215,7 +215,7 @@ impl Display for Device {
             Device::RequestSecondaryDeviceAttributes => write!(f, ">c")?,
             Device::RequestTertiaryDeviceAttributes => write!(f, "=c")?,
             Device::RequestTerminalNameAndVersion => write!(f, ">q")?,
-            Device::RequestTerminalParameters(n) => write!(f, "{};1;1;128;128;1;0x", n + 2)?,
+            Device::RequestTerminalParameters(n) => write!(f, "{n}x")?,
             Device::StatusReport => write!(f, "5n")?,
             Device::XtSmGraphics(g) => {
                 write!(f, "?{};{}", g.item, g.action_or_status)?;

@@ -1,4 +1,5 @@
-use super::frecency::Frecency;
+use super::frecency::{rank_by_frecency, Frecency};
+use super::recents_store;
 use crate::overlay::selector::{matcher_pattern, matcher_score};
 use crate::termwindow::box_model::*;
 use crate::termwindow::menu_style::MenuStyle;
@@ -96,33 +97,28 @@ fn recent_file_name() -> PathBuf {
 }
 
 fn load_recents() -> anyhow::Result<Vec<Recent>> {
-    let file_name = recent_file_name();
-    let f = std::fs::File::open(&file_name)?;
-    let mut recents: Vec<Recent> = serde_json::from_reader(f)?;
-    recents.sort_by(|a, b| b.frecency.score().partial_cmp(&a.frecency.score()).unwrap());
-    Ok(recents)
+    let recents: Vec<Recent> = recents_store::read(&recent_file_name())?;
+    Ok(rank_by_frecency(recents, |recent| &recent.frecency))
 }
 
 fn save_recent(alias: &Alias) -> anyhow::Result<()> {
-    let mut recents = load_recents().unwrap_or_else(|_| vec![]);
     let glyph = alias.glyph();
-    if let Some(recent_idx) = recents.iter().position(|r| r.glyph == glyph) {
-        let recent = recents.get_mut(recent_idx).unwrap();
-        recent.frecency.register_access();
-    } else {
-        let mut frecency = Frecency::new();
-        frecency.register_access();
-        recents.push(Recent {
-            glyph,
-            name: alias.name().to_string(),
-            frecency,
-        });
-    }
-
-    let json = serde_json::to_string(&recents)?;
-    let file_name = recent_file_name();
-    std::fs::write(&file_name, json)?;
-    Ok(())
+    recents_store::update(&recent_file_name(), |mut recents: Vec<Recent>| {
+        // A record that cannot be scored is not kept (nor written back).
+        recents.retain(|recent| recent.frecency.is_valid());
+        if let Some(recent) = recents.iter_mut().find(|r| r.glyph == glyph) {
+            recent.frecency.register_access();
+        } else {
+            let mut frecency = Frecency::new();
+            frecency.register_access();
+            recents.push(Recent {
+                glyph: glyph.clone(),
+                name: alias.name().to_string(),
+                frecency,
+            });
+        }
+        recents
+    })
 }
 
 fn build_aliases() -> Vec<Alias> {
@@ -272,8 +268,6 @@ fn compute_matches(selection: &str, aliases: &[Alias], group: CharSelectGroup) -
             .par_iter()
             .enumerate()
             .filter_map(|(row_idx, entry)| {
-                let glyph = entry.glyph();
-
                 let alias_result = matcher_score(&pattern, &entry.name)
                     .map(|score| MatchResult::new(row_idx, score, selection, aliases));
 
@@ -281,13 +275,10 @@ fn compute_matches(selection: &str, aliases: &[Alias], group: CharSelectGroup) -
                     Some(sel) => {
                         let codepoints = entry.codepoints();
                         if codepoints == *sel {
-                            Some((
-                                glyph,
-                                MatchResult {
-                                    row_idx,
-                                    score: u32::MAX,
-                                },
-                            ))
+                            Some(MatchResult {
+                                row_idx,
+                                score: u32::MAX,
+                            })
                         } else {
                             let number_result = matcher_score(&pattern, &codepoints)
                                 .map(|score| MatchResult::new(row_idx, score, selection, aliases));
@@ -296,21 +287,20 @@ fn compute_matches(selection: &str, aliases: &[Alias], group: CharSelectGroup) -
                                 (
                                     Some(MatchResult { score: a, .. }),
                                     Some(MatchResult { score: b, .. }),
-                                ) => Some((
-                                    glyph,
-                                    MatchResult {
-                                        row_idx,
-                                        score: a.max(b),
-                                    },
-                                )),
-                                (Some(a), None) | (None, Some(a)) => Some((glyph, a)),
+                                ) => Some(MatchResult {
+                                    row_idx,
+                                    score: a.max(b),
+                                }),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
                                 (None, None) => None,
                             }
                         }
                     }
-                    None => alias_result.map(|a| (glyph, a)),
+                    None => alias_result,
                 }
             })
+            // The text of the glyph is only built for what matched.
+            .map(|result| (aliases[result.row_idx].glyph(), result))
             .collect();
 
         let mut matches = HashMap::<String, MatchResult>::new();

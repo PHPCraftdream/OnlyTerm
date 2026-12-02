@@ -362,6 +362,7 @@ impl PseudoCon {
         Ok(WinChild {
             proc: Mutex::new(proc),
             job: std::sync::Arc::new(Mutex::new(super::JobState::new(job))),
+            exit_waiter: None,
         })
     }
 }

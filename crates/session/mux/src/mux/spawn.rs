@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::LocalDomain;
 
 impl Mux {
     pub fn set_banner(&self, banner: Option<String>) {
@@ -96,23 +97,18 @@ impl Mux {
             pane.get_current_working_dir(policy)
         };
 
-        url.and_then(|url| {
-            percent_decode_str(url.path())
-                .decode_utf8()
-                .ok()
-                .map(|path| path.into_owned())
-        })
-        .map(|path| {
-            // On Windows the file URI can produce a path like:
-            // `/C:\Users` which is valid in a file URI, but the leading slash
-            // is not liked by the windows file APIs, so we strip it off here.
-            let bytes = path.as_bytes();
-            if bytes.len() > 2 && bytes[0] == b'/' && bytes[2] == b':' {
-                path[1..].to_owned()
-            } else {
-                path
-            }
-        })
+        // A server of another name is only a UNC server for a pane that runs
+        // on this machine.
+        let local_host = self
+            .get_domain(target_domain)
+            .is_some_and(|domain| domain.downcast_ref::<LocalDomain>().is_some())
+            .then(|| {
+                hostname::get()
+                    .ok()
+                    .and_then(|name| name.into_string().ok())
+            })
+            .flatten();
+        url.and_then(|url| super::cwd_url::directory_of_url(&url, local_host.as_deref()))
     }
 
     pub async fn split_pane(

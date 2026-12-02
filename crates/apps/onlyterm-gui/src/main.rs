@@ -264,9 +264,17 @@ fn notify_on_panic() {
     }));
 }
 
+/// What every way out of the process does first: the blob folder is removed.
+/// `process::exit` runs no destructors, and not every subcommand
+/// (`serial`, `connect`) went through the one place that cleared it.
+fn cleanup_before_exit() {
+    onlyterm_blob_leases::clear_storage();
+}
+
 pub(crate) fn terminate_with_error_message(err: &str) -> ! {
     log::error!("{}; terminating", err);
     fatal_toast_notification("OnlyTerm Error", err);
+    cleanup_before_exit();
     std::process::exit(1);
 }
 
@@ -311,6 +319,7 @@ fn main() {
     }
     Mux::shutdown();
     frontend::shutdown();
+    cleanup_before_exit();
 }
 
 fn maybe_show_configuration_error_window() {
