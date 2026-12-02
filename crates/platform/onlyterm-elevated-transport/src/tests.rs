@@ -520,4 +520,40 @@ mod test_cases {
         assert!(listener.accept(deadline, || false).is_ok());
         assert!(client.join().expect("client thread").is_ok());
     }
+
+    /// A peer that sends the start of a request one byte at a time never trips
+    /// the timeout of a single read. The deadline of `accept` still ends the
+    /// wait: it does not matter how the peer spends the time.
+    #[test]
+    fn test_a_peer_that_trickles_bytes_does_not_outlast_the_deadline() {
+        let listener = RendezvousListener::bind().expect("bind should succeed");
+        let port = listener.port();
+
+        let trickle = std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let _ = stream.write_all(b"GET /");
+            // Bounded, so that the test ends even if the deadline is not kept.
+            while started.elapsed() < Duration::from_secs(15) {
+                if stream.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+
+        let started = Instant::now();
+        let err = match listener.accept(started + Duration::from_secs(1), || false) {
+            Err(err) => err,
+            Ok(_) => panic!("nobody completed the handshake"),
+        };
+        let waited = started.elapsed();
+
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        assert!(
+            waited < Duration::from_secs(8),
+            "the deadline was kept only after {waited:?}"
+        );
+        trickle.join().expect("trickle thread");
+    }
 }

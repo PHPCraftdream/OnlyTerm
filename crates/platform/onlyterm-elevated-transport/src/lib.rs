@@ -33,6 +33,7 @@
 //! anything else.
 
 mod bridge;
+mod deadline;
 mod peer;
 mod rendezvous;
 
