@@ -55,7 +55,7 @@ kitty-shm = ["dep:nix", "dep:winapi"]
 use_serde = ["dep:serde", "onlyterm-color-types/use_serde", "onlyterm-blob-leases/serde", "bitflags/serde", "onlyterm-input-types/serde"]
 use_image = ["image", "dep:image"]
 image = ["sha2", "onlyterm-blob-leases"]
-tmux_cc = ["dep:pest", "dep:pest_derive"]
+tmux_cc = ["std", "dep:pest", "dep:pest_derive"]
 docs = ["use_serde", "image", "tmux_cc", "kitty-shm"]
 
 [dev-dependencies]

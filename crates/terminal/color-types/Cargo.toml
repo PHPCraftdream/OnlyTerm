@@ -9,7 +9,7 @@ license = "MIT"
 
 [features]
 use_serde = ["serde"]
-std = ["serde/std", "csscolorparser/lab"]
+std = ["serde?/std", "csscolorparser/lab"]
 
 [dependencies]
 csscolorparser = {workspace=true, optional=true}
