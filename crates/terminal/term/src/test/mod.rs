@@ -4,6 +4,7 @@
 use super::*;
 mod control_codes;
 use bitflags::bitflags;
+mod graphics_budgets;
 mod image;
 mod mouse;
 mod narrow_table_test;
