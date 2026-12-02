@@ -10,7 +10,9 @@ pub(super) fn scale_frame_duration(duration: Duration, speed: f32) -> Duration {
     if speed == 1.0 {
         return duration;
     }
-    Duration::try_from_secs_f32(duration.as_secs_f32() / speed).unwrap_or(duration)
+    // In f64: f32 has too few digits for a duration in seconds, and 100 ms
+    // at twice the speed came out as 50.000001 ms.
+    Duration::try_from_secs_f64(duration.as_secs_f64() / f64::from(speed)).unwrap_or(duration)
 }
 
 #[cfg(test)]
