@@ -79,12 +79,33 @@ impl SessionHandler {
         }
     }
 
+    /// The state of this session for a pane. It is kept for a pane that is
+    /// there; for one that is not (a request names whatever pane it likes)
+    /// the state is made for the request and not kept.
     pub(crate) fn per_pane(&mut self, pane_id: PaneId) -> Arc<Mutex<PerPane>> {
-        Arc::clone(
-            self.per_pane
-                .entry(pane_id)
-                .or_insert_with(|| Arc::new(Mutex::new(PerPane::default()))),
-        )
+        self.per_pane_if(pane_id, || {
+            Mux::try_get().is_some_and(|mux| mux.get_pane(pane_id).is_some())
+        })
+    }
+
+    fn per_pane_if(
+        &mut self,
+        pane_id: PaneId,
+        exists: impl FnOnce() -> bool,
+    ) -> Arc<Mutex<PerPane>> {
+        if let Some(state) = self.per_pane.get(&pane_id) {
+            return Arc::clone(state);
+        }
+        let state = Arc::new(Mutex::new(PerPane::default()));
+        if exists() {
+            self.per_pane.insert(pane_id, Arc::clone(&state));
+        }
+        state
+    }
+
+    /// The pane is gone: what this session kept for it goes too.
+    pub(crate) fn forget_pane(&mut self, pane_id: PaneId) {
+        self.per_pane.remove(&pane_id);
     }
 
     pub fn schedule_pane_push(&mut self, pane_id: PaneId) {
