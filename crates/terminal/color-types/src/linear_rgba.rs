@@ -1,12 +1,22 @@
 use crate::conversion_tables::{
     linear_f32_to_srgb8, linear_f32_to_srgbf32, rgb_to_linear_f32, srgb8_to_linear_f32,
 };
+use crate::identity::{canonical_bits, same_component};
 use crate::{SrgbaPixel, SrgbaTuple};
 use core::hash::{Hash, Hasher};
 
 /// A pixel value encoded as linear RGBA values in f32 format (range: 0.0-1.0)
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct LinearRgba(pub f32, pub f32, pub f32, pub f32);
+
+impl PartialEq for LinearRgba {
+    fn eq(&self, other: &Self) -> bool {
+        same_component(self.0, other.0)
+            && same_component(self.1, other.1)
+            && same_component(self.2, other.2)
+            && same_component(self.3, other.3)
+    }
+}
 
 impl Eq for LinearRgba {}
 
@@ -15,10 +25,10 @@ impl Hash for LinearRgba {
     where
         H: Hasher,
     {
-        self.0.to_ne_bytes().hash(state);
-        self.1.to_ne_bytes().hash(state);
-        self.2.to_ne_bytes().hash(state);
-        self.3.to_ne_bytes().hash(state);
+        canonical_bits(self.0).hash(state);
+        canonical_bits(self.1).hash(state);
+        canonical_bits(self.2).hash(state);
+        canonical_bits(self.3).hash(state);
     }
 }
 
@@ -288,6 +298,47 @@ mod tests {
         assert!(
             boosted.contrast_ratio(&color) > 1.0,
             "boosted color must be at least some improvement over the original 1:1 ratio"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod identity_tests {
+    use super::*;
+    use core::hash::BuildHasher;
+    use std::collections::hash_map::RandomState;
+
+    #[test]
+    fn signed_zeros_are_equal_and_hash_alike() {
+        let positive = LinearRgba(0.0, 0.0, 0.0, 1.0);
+        let negative = LinearRgba(-0.0, 0.0, -0.0, 1.0);
+        assert_eq!(positive, negative);
+
+        // One hasher state for both: a random one per call would differ.
+        let state = RandomState::new();
+        assert_eq!(state.hash_one(positive), state.hash_one(negative));
+    }
+
+    #[test]
+    fn nan_is_equal_to_itself_and_hashes_alike() {
+        let a = LinearRgba(f32::NAN, 0.5, 0.5, 1.0);
+        let other_nan = LinearRgba(-f32::NAN, 0.5, 0.5, 1.0);
+        assert_eq!(a, a);
+        assert_eq!(a, other_nan);
+
+        let state = RandomState::new();
+        assert_eq!(state.hash_one(a), state.hash_one(other_nan));
+    }
+
+    #[test]
+    fn different_numbers_stay_different() {
+        assert_ne!(
+            LinearRgba(0.1, 0.2, 0.3, 1.0),
+            LinearRgba(0.1, 0.2, 0.30001, 1.0)
+        );
+        assert_ne!(
+            LinearRgba(f32::NAN, 0.0, 0.0, 1.0),
+            LinearRgba(0.0, 0.0, 0.0, 1.0)
         );
     }
 }

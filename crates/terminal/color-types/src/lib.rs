@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod conversion_tables;
+mod identity;
 mod linear_rgba;
 mod srgba_pixel;
 mod srgba_tuple;
