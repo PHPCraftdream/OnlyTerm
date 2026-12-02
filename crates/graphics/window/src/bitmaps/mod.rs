@@ -44,111 +44,119 @@ impl_downcast!(Texture2d);
 
 /// A bitmap in big endian rbga32 color format with abstract
 /// storage filled in by the trait implementation.
+///
+/// An implementation provides its storage as a slice and its dimensions; they
+/// are two separate pieces of information, and for an image that came from
+/// outside (a mux server, a file) they can disagree. So every accessor here
+/// checks the length of the storage against the dimensions, and the coordinates
+/// against both, before it touches a pixel: a disagreement is a panic at the
+/// accessor, never a read or write outside the storage.
 pub trait BitmapImage {
-    /// Obtain a read only pointer to the pixel data
-    /// # Safety
-    /// The caller is responsible for ensuring that pixel
-    /// access is bounded by the image_dimensions
-    unsafe fn pixel_data(&self) -> *const u8;
+    /// The bgra32 pixel storage: rows of `width` pixels of 4 bytes each, one
+    /// after the other, `width * height * 4` bytes or more.
+    fn pixel_bytes(&self) -> &[u8];
 
-    /// Obtain a mutable pointer to the pixel data
-    /// # Safety
-    /// The caller is responsible for ensuring that pixel
-    /// access is bounded by the image_dimensions
-    unsafe fn pixel_data_mut(&mut self) -> *mut u8;
+    /// The same storage, to write to.
+    fn pixel_bytes_mut(&mut self) -> &mut [u8];
 
     /// Return the pair (width, height) of the image, measured in pixels
     fn image_dimensions(&self) -> (usize, usize);
 
-    fn pixel_data_slice(&self) -> &[u8] {
+    /// The number of bytes that the dimensions call for.
+    fn byte_len(&self) -> usize {
         let (width, height) = self.image_dimensions();
-        // SAFETY: by the `pixel_data` contract the returned pointer addresses at
-        // least `width * height * 4` bytes (bgra32 storage).
-        unsafe {
-            let first = self.pixel_data();
-            std::slice::from_raw_parts(first, width * height * 4)
-        }
+        width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .unwrap_or_else(|| panic!("a {width}x{height} image does not fit in memory"))
+    }
+
+    fn pixel_data_slice(&self) -> &[u8] {
+        let len = self.byte_len();
+        let bytes = self.pixel_bytes();
+        assert!(
+            bytes.len() >= len,
+            "the pixel storage has {} bytes, the image dimensions call for {len}",
+            bytes.len()
+        );
+        &bytes[..len]
     }
 
     fn pixel_data_slice_mut(&mut self) -> &mut [u8] {
-        let (width, height) = self.image_dimensions();
-        // SAFETY: same storage contract as `pixel_data_slice`, for the mutable pointer.
-        unsafe {
-            let first = self.pixel_data_mut();
-            std::slice::from_raw_parts_mut(first, width * height * 4)
-        }
+        let len = self.byte_len();
+        let have = self.pixel_bytes().len();
+        assert!(
+            have >= len,
+            "the pixel storage has {have} bytes, the image dimensions call for {len}"
+        );
+        &mut self.pixel_bytes_mut()[..len]
     }
 
     #[inline]
     fn pixels(&self) -> &[u32] {
-        let (width, height) = self.image_dimensions();
-        // SAFETY: the bgra32 storage is `width*height*4` bytes, i.e. `width*height`
-        // `u32`s; the storage is naturally aligned for `u32` access.
-        unsafe {
-            #[allow(clippy::cast_ptr_alignment)]
-            let first = self.pixel_data() as *const u32;
-            std::slice::from_raw_parts(first, width * height)
-        }
+        // SAFETY: every bit pattern is a valid `u32`, and `align_to` hands back
+        // only the part of the slice that is aligned for `u32`; what is left over
+        // at either end is checked to be nothing.
+        let (head, pixels, tail) = unsafe { self.pixel_data_slice().align_to::<u32>() };
+        assert!(
+            head.is_empty() && tail.is_empty(),
+            "the pixel storage is not aligned for 32 bit pixels"
+        );
+        pixels
     }
 
     #[inline]
     fn pixels_mut(&mut self) -> &mut [u32] {
-        let (width, height) = self.image_dimensions();
-        // SAFETY: same as `pixels`, for the mutable pointer.
-        unsafe {
-            #[allow(clippy::cast_ptr_alignment)]
-            let first = self.pixel_data_mut() as *mut u32;
-            std::slice::from_raw_parts_mut(first, width * height)
-        }
+        // SAFETY: as in `pixels`.
+        let (head, pixels, tail) = unsafe { self.pixel_data_slice_mut().align_to_mut::<u32>() };
+        assert!(
+            head.is_empty() && tail.is_empty(),
+            "the pixel storage is not aligned for 32 bit pixels"
+        );
+        pixels
     }
 
     #[inline]
     /// Obtain a mutable reference to the raw bgra pixel at the specified coordinates
     fn pixel_mut(&mut self, x: usize, y: usize) -> &mut u32 {
         let (width, height) = self.image_dimensions();
-        debug_assert!(
+        assert!(
             x < width && y < height,
-            "x={} width={} y={} height={}",
-            x,
-            width,
-            y,
-            height
+            "x={x} width={width} y={y} height={height}"
         );
-        // SAFETY: `x < width && y < height` is asserted above, so the byte
-        // offset lands inside the `width*height*4` bgra32 storage; the access is
-        // `u32`-aligned.
-        unsafe {
-            let offset = (y * width * 4) + (x * 4);
-            #[allow(clippy::cast_ptr_alignment)]
-            &mut *(self.pixel_data_mut().add(offset) as *mut u32)
-        }
+        &mut self.pixels_mut()[y * width + x]
     }
 
     #[inline]
     /// Read the raw bgra pixel at the specified coordinates
     fn pixel(&self, x: usize, y: usize) -> &u32 {
         let (width, height) = self.image_dimensions();
-        debug_assert!(x < width && y < height);
-        // SAFETY: `x < width && y < height` is asserted above, so the byte
-        // offset lands inside the bgra32 storage; the access is `u32`-aligned.
-        unsafe {
-            let offset = (y * width * 4) + (x * 4);
-            #[allow(clippy::cast_ptr_alignment)]
-            &*(self.pixel_data().add(offset) as *const u32)
-        }
+        assert!(
+            x < width && y < height,
+            "x={x} width={width} y={y} height={height}"
+        );
+        &self.pixels()[y * width + x]
     }
 
+    /// The pixels `x1..x2` of row `y`.
     #[inline]
     fn horizontal_pixel_range(&self, x1: usize, x2: usize, y: usize) -> &[u32] {
-        // SAFETY: `pixel(x1, y)` is a valid `u32` inside the row `y`, and the row
-        // is contiguous, so `x2 - x1` elements starting there are in-bounds.
-        unsafe { std::slice::from_raw_parts(self.pixel(x1, y), x2 - x1) }
+        let (width, height) = self.image_dimensions();
+        assert!(
+            x1 <= x2 && x2 <= width && y < height,
+            "x1={x1} x2={x2} width={width} y={y} height={height}"
+        );
+        &self.pixels()[y * width + x1..y * width + x2]
     }
 
     #[inline]
     fn horizontal_pixel_range_mut(&mut self, x1: usize, x2: usize, y: usize) -> &mut [u32] {
-        // SAFETY: same contiguity rationale as `horizontal_pixel_range`.
-        unsafe { std::slice::from_raw_parts_mut(self.pixel_mut(x1, y), x2 - x1) }
+        let (width, height) = self.image_dimensions();
+        assert!(
+            x1 <= x2 && x2 <= width && y < height,
+            "x1={x1} x2={x2} width={width} y={y} height={height}"
+        );
+        &mut self.pixels_mut()[y * width + x1..y * width + x2]
     }
 
     /// Clear the entire image to the specific color
@@ -158,22 +166,19 @@ pub trait BitmapImage {
         }
     }
 
+    /// Fill the part of `rect` that is inside the image.
     fn clear_rect(&mut self, rect: Rect, color: SrgbaPixel) {
         let (dim_width, dim_height) = self.image_dimensions();
-        let max_x = rect.max_x().min(dim_width as isize) as usize;
-        let max_y = rect.max_y().min(dim_height as isize) as usize;
-
-        let dest_x = rect.origin.x.max(0) as usize;
-        if dest_x >= dim_width {
+        let Some(inside) = rect.intersection(&Rect::from_size(Size::new(
+            dim_width as isize,
+            dim_height as isize,
+        ))) else {
             return;
-        }
-        let dest_y = rect.origin.y.max(0) as usize;
-
-        for y in dest_y..max_y {
-            let range = self.horizontal_pixel_range_mut(dest_x, max_x, y);
-            for c in range {
-                *c = color.as_srgba32();
-            }
+        };
+        let (x1, x2) = (inside.min_x() as usize, inside.max_x() as usize);
+        for y in inside.min_y() as usize..inside.max_y() as usize {
+            self.horizontal_pixel_range_mut(x1, x2, y)
+                .fill(color.as_srgba32());
         }
     }
 
@@ -229,57 +234,51 @@ pub trait BitmapImage {
         );
     }
 
+    /// Copy `src_rect` of `im` (all of it by default) to this image with its
+    /// top left corner at `dest_top_left`. Whatever of the source rectangle is
+    /// not inside `im`, and whatever of the copy lands outside this image, is
+    /// left out; the rest keeps its place.
     fn draw_image(&mut self, dest_top_left: Point, src_rect: Option<Rect>, im: &dyn BitmapImage) {
         let (im_width, im_height) = im.image_dimensions();
+        let (dim_width, dim_height) = self.image_dimensions();
         let src_rect = src_rect
             .unwrap_or_else(|| Rect::from_size(Size::new(im_width as isize, im_height as isize)));
 
-        let (dim_width, dim_height) = self.image_dimensions();
-        debug_assert!(
-            src_rect.size.width <= im_width as isize && src_rect.size.height <= im_height as isize
-        );
-
-        let desired_width = src_rect.max_x().saturating_sub(src_rect.min_x()).max(0);
-        let src_width = desired_width.min(im_width as isize).max(0);
-        let dest_rightmost = dest_top_left
-            .x
-            .saturating_add(src_width)
-            .min(dim_width as isize);
-        let dest_width = dest_rightmost.saturating_sub(dest_top_left.x).max(0);
-        let copy_width = dest_width.min(src_width).max(0);
-
-        let desired_height = src_rect.max_y().saturating_sub(src_rect.min_y()).max(0);
-        let src_height = desired_height.min(im_height as isize).max(0);
-        let dest_bottommost = dest_top_left
-            .y
-            .saturating_add(src_height)
-            .min(dim_height as isize);
-        let dest_height = dest_bottommost.saturating_sub(dest_top_left.y).max(0);
-        let copy_height = dest_height.min(src_height).max(0);
-
-        if copy_width == 0 || copy_height == 0 {
+        // The part of the source that exists, and where it goes.
+        let Some(src) = src_rect.intersection(&Rect::from_size(Size::new(
+            im_width as isize,
+            im_height as isize,
+        ))) else {
             return;
-        }
+        };
+        let dest = Rect::new(
+            Point::new(
+                dest_top_left
+                    .x
+                    .saturating_add(src.origin.x - src_rect.origin.x),
+                dest_top_left
+                    .y
+                    .saturating_add(src.origin.y - src_rect.origin.y),
+            ),
+            src.size,
+        );
+        // The part of that which is inside this image.
+        let Some(visible) = dest.intersection(&Rect::from_size(Size::new(
+            dim_width as isize,
+            dim_height as isize,
+        ))) else {
+            return;
+        };
+        let src_x = (src.origin.x + (visible.origin.x - dest.origin.x)) as usize;
+        let src_y = (src.origin.y + (visible.origin.y - dest.origin.y)) as usize;
+        let width = visible.size.width as usize;
 
-        for y in src_rect.origin.y..src_rect.origin.y + copy_height {
-            let dest_y = y + dest_top_left.y - src_rect.origin.y;
-            if dest_y < 0 {
-                continue;
-            }
-
-            let src_pixels = im.horizontal_pixel_range(
-                src_rect.min_x() as usize,
-                (src_rect.min_x() + copy_width) as usize,
-                y as usize,
-            );
-            let dest_pixels = self.horizontal_pixel_range_mut(
-                dest_top_left.x.max(0) as usize,
-                (dest_top_left.x + copy_width).max(0) as usize,
-                dest_y as usize,
-            );
-            for (src_pix, dest_pix) in src_pixels.iter().zip(dest_pixels.iter_mut()) {
-                *dest_pix = *src_pix;
-            }
+        for row in 0..visible.size.height as usize {
+            let src_pixels = im.horizontal_pixel_range(src_x, src_x + width, src_y + row);
+            let dest_x = visible.origin.x as usize;
+            let dest_y = visible.origin.y as usize + row;
+            self.horizontal_pixel_range_mut(dest_x, dest_x + width, dest_y)
+                .copy_from_slice(src_pixels);
         }
     }
 }
@@ -312,22 +311,58 @@ impl Image {
     /// Create a new bgra32 image buffer with the specified dimensions.
     /// The buffer is initialized to all zeroes.
     pub fn new(width: usize, height: usize) -> Image {
-        let size = height * width * 4;
-        let mut data = vec![0; size];
-        data.resize(size, 0);
+        let size = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .unwrap_or_else(|| panic!("a {width}x{height} image does not fit in memory"));
         Image {
-            data,
+            data: vec![0; size],
             width,
             height,
         }
     }
 
+    /// Takes the bgra32 pixels of a `width` by `height` image.
+    ///
+    /// # Panics
+    /// If `data` is not exactly `width * height * 4` bytes: a pixel buffer and
+    /// the dimensions that it is read with must agree. See `try_from_raw` for
+    /// data that comes from outside.
     pub fn from_raw(width: usize, height: usize, data: Vec<u8>) -> Self {
-        Self {
+        match Self::try_from_raw(width, height, data) {
+            Ok(image) => image,
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// Like `from_raw`, for data that can be wrong: an error says how.
+    pub fn try_from_raw(
+        width: usize,
+        height: usize,
+        data: Vec<u8>,
+    ) -> Result<Self, ImageSizeError> {
+        let expected = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(ImageSizeError {
+                width,
+                height,
+                len: data.len(),
+                expected: None,
+            })?;
+        if data.len() != expected {
+            return Err(ImageSizeError {
+                width,
+                height,
+                len: data.len(),
+                expected: Some(expected),
+            });
+        }
+        Ok(Self {
             data,
             width,
             height,
-        }
+        })
     }
 
     /// Create a new bgra32 image buffer with the specified dimensions.
@@ -394,18 +429,47 @@ impl Image {
 }
 
 impl BitmapImage for Image {
-    unsafe fn pixel_data(&self) -> *const u8 {
-        self.data.as_ptr()
+    fn pixel_bytes(&self) -> &[u8] {
+        &self.data
     }
 
-    unsafe fn pixel_data_mut(&mut self) -> *mut u8 {
-        self.data.as_mut_ptr()
+    fn pixel_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.data
     }
 
     fn image_dimensions(&self) -> (usize, usize) {
         (self.width, self.height)
     }
 }
+
+/// The pixel buffer of an image is not the size that its dimensions call for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageSizeError {
+    pub width: usize,
+    pub height: usize,
+    pub len: usize,
+    /// `None` when `width * height * 4` itself does not fit in a `usize`.
+    pub expected: Option<usize>,
+}
+
+impl std::fmt::Display for ImageSizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.expected {
+            Some(expected) => write!(
+                f,
+                "a {}x{} image takes {expected} bytes of pixels, but {} were given",
+                self.width, self.height, self.len
+            ),
+            None => write!(
+                f,
+                "a {}x{} image is too large to be described in bytes",
+                self.width, self.height
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ImageSizeError {}
 
 #[derive(Debug)]
 pub struct ImageTexture {
@@ -441,5 +505,227 @@ impl Texture2d for ImageTexture {
     fn height(&self) -> usize {
         let (_width, height) = self.image.borrow().image_dimensions();
         height
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: isize, y: isize, w: isize, h: isize) -> Rect {
+        Rect::new(Point::new(x, y), Size::new(w, h))
+    }
+
+    /// An image whose pixel at (x, y) is `y * 100 + x + 1`.
+    fn numbered(width: usize, height: usize) -> Image {
+        let mut image = Image::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                *image.pixel_mut(x, y) = (y * 100 + x + 1) as u32;
+            }
+        }
+        image
+    }
+
+    fn row(image: &Image, y: usize) -> Vec<u32> {
+        (0..image.image_dimensions().0)
+            .map(|x| *image.pixel(x, y))
+            .collect()
+    }
+
+    #[test]
+    fn a_pixel_buffer_of_the_wrong_size_is_refused_not_trusted() {
+        assert!(Image::try_from_raw(2, 2, vec![0; 16]).is_ok());
+        let short = Image::try_from_raw(2, 2, vec![0; 15]).unwrap_err();
+        assert_eq!(
+            short,
+            ImageSizeError {
+                width: 2,
+                height: 2,
+                len: 15,
+                expected: Some(16)
+            }
+        );
+        assert!(Image::try_from_raw(2, 2, vec![0; 17]).is_err());
+        // Dimensions whose byte count does not fit in a usize at all.
+        let huge = Image::try_from_raw(usize::MAX, 2, vec![]).unwrap_err();
+        assert_eq!(huge.expected, None);
+        assert!(huge.to_string().contains("too large"));
+    }
+
+    #[test]
+    #[should_panic(expected = "takes 16 bytes")]
+    fn from_raw_panics_on_a_buffer_of_the_wrong_size() {
+        let _ = Image::from_raw(2, 2, vec![0; 4]);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit in memory")]
+    fn an_image_too_large_to_describe_is_not_made() {
+        let _ = Image::new(usize::MAX / 2, 3);
+    }
+
+    /// An implementation whose storage is shorter than its dimensions say, the
+    /// way an image from the mux with inconsistent fields would be.
+    struct Short;
+
+    impl BitmapImage for Short {
+        fn pixel_bytes(&self) -> &[u8] {
+            &[0; 8]
+        }
+        fn pixel_bytes_mut(&mut self) -> &mut [u8] {
+            unreachable!()
+        }
+        fn image_dimensions(&self) -> (usize, usize) {
+            (1000, 1000)
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "call for 4000000")]
+    fn storage_shorter_than_the_dimensions_panics_instead_of_reading_past_it() {
+        let _ = Short.pixel_data_slice();
+    }
+
+    #[test]
+    #[should_panic(expected = "call for 4000000")]
+    fn every_accessor_checks_the_storage_not_just_one() {
+        let _ = Short.pixels();
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_pixel_outside_the_image_panics_in_release_builds_too() {
+        let image = Image::new(4, 4);
+        let _ = image.pixel(4, 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_row_range_past_the_end_panics() {
+        let image = Image::new(4, 4);
+        let _ = image.horizontal_pixel_range(2, 5, 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_reversed_row_range_panics() {
+        let image = Image::new(4, 4);
+        let _ = image.horizontal_pixel_range(3, 2, 0);
+    }
+
+    #[test]
+    fn rows_and_pixels_agree_with_the_layout() {
+        let image = numbered(4, 3);
+        assert_eq!(image.horizontal_pixel_range(1, 3, 2), &[202, 203]);
+        assert_eq!(*image.pixel(3, 1), 104);
+        assert_eq!(image.pixels().len(), 12);
+        assert_eq!(image.pixel_data_slice().len(), 48);
+    }
+
+    #[test]
+    fn clear_rect_fills_only_the_part_inside() {
+        let mut image = Image::new(4, 4);
+        image.clear_rect(rect(-2, -2, 4, 4), SrgbaPixel::rgba(0, 0, 0, 0xff));
+        let filled = |image: &Image, x, y| *image.pixel(x, y) != 0;
+        assert!(filled(&image, 0, 0) && filled(&image, 1, 1));
+        assert!(!filled(&image, 2, 1) && !filled(&image, 1, 2));
+    }
+
+    #[test]
+    fn clear_rect_outside_the_image_does_nothing() {
+        let mut image = Image::new(4, 4);
+        for outside in [
+            rect(-10, 0, 5, 4),
+            rect(0, -10, 4, 5),
+            rect(4, 0, 3, 3),
+            rect(0, 4, 3, 3),
+            rect(100, 100, 10, 10),
+            rect(2, 2, 0, 5),
+            rect(2, 2, -3, 3),
+        ] {
+            image.clear_rect(outside, SrgbaPixel::rgba(1, 2, 3, 4));
+        }
+        assert!(image.pixels().iter().all(|p| *p == 0));
+    }
+
+    #[test]
+    fn draw_image_copies_a_source_rectangle_to_the_place_asked_for() {
+        let src = numbered(4, 4);
+        let mut dest = Image::new(6, 6);
+        dest.draw_image(Point::new(1, 2), Some(rect(1, 1, 2, 2)), &src);
+        assert_eq!(&row(&dest, 2)[1..3], &[102, 103]);
+        assert_eq!(&row(&dest, 3)[1..3], &[202, 203]);
+        assert_eq!(row(&dest, 1), vec![0; 6]);
+        assert_eq!(*dest.pixel(3, 2), 0);
+    }
+
+    #[test]
+    fn draw_image_of_the_whole_source_by_default() {
+        let src = numbered(2, 2);
+        let mut dest = Image::new(3, 3);
+        dest.draw_image(Point::new(0, 0), None, &src);
+        assert_eq!(row(&dest, 0), vec![1, 2, 0]);
+        assert_eq!(row(&dest, 1), vec![101, 102, 0]);
+        assert_eq!(row(&dest, 2), vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn draw_image_clips_at_every_edge_of_the_destination_and_keeps_the_rest_in_place() {
+        let src = numbered(3, 3);
+        // Hanging off the left and top: the visible part is the bottom right
+        // of the source, not the top left shifted.
+        let mut dest = Image::new(3, 3);
+        dest.draw_image(Point::new(-1, -1), None, &src);
+        assert_eq!(row(&dest, 0), vec![102, 103, 0]);
+        assert_eq!(row(&dest, 1), vec![202, 203, 0]);
+        assert_eq!(row(&dest, 2), vec![0, 0, 0]);
+
+        // Hanging off the right and bottom.
+        let mut dest = Image::new(3, 3);
+        dest.draw_image(Point::new(2, 2), None, &src);
+        assert_eq!(row(&dest, 2), vec![0, 0, 1]);
+        assert_eq!(row(&dest, 1), vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn draw_image_with_a_source_rectangle_larger_than_the_source() {
+        let src = numbered(2, 2);
+        let mut dest = Image::new(5, 5);
+        // The rectangle reaches 3 pixels left of and 3 above the source, and
+        // past its right and bottom: only the part that exists is copied, in
+        // its place relative to the rectangle.
+        dest.draw_image(Point::new(0, 0), Some(rect(-3, -3, 8, 8)), &src);
+        assert_eq!(*dest.pixel(3, 3), 1);
+        assert_eq!(*dest.pixel(4, 3), 2);
+        assert_eq!(*dest.pixel(3, 4), 101);
+        assert_eq!(*dest.pixel(4, 4), 102);
+        assert_eq!(*dest.pixel(0, 0), 0);
+    }
+
+    #[test]
+    fn draw_image_leaves_the_destination_alone_when_nothing_overlaps() {
+        let src = numbered(2, 2);
+        for (at, from) in [
+            (Point::new(10, 10), None),
+            (Point::new(-10, 0), None),
+            (Point::new(0, 0), Some(rect(5, 5, 2, 2))),
+            (Point::new(0, 0), Some(rect(-5, -5, 2, 2))),
+            (Point::new(0, 0), Some(rect(0, 0, 0, 0))),
+            (Point::new(isize::MAX, isize::MAX), None),
+            (Point::new(isize::MIN, isize::MIN), None),
+        ] {
+            let mut dest = Image::new(3, 3);
+            dest.draw_image(at, from, &src);
+            assert!(dest.pixels().iter().all(|p| *p == 0), "{at:?} {from:?}");
+        }
+    }
+
+    #[test]
+    fn the_storage_is_aligned_for_pixels() {
+        for width in 1..9 {
+            let image = Image::new(width, 3);
+            assert_eq!(image.pixels().len(), width * 3);
+        }
     }
 }

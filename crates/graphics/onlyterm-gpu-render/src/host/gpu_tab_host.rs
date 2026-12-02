@@ -179,11 +179,11 @@ struct BorrowedAtlasImage<'a> {
 }
 
 impl BitmapImage for BorrowedAtlasImage<'_> {
-    unsafe fn pixel_data(&self) -> *const u8 {
-        self.pixels.as_ptr()
+    fn pixel_bytes(&self) -> &[u8] {
+        self.pixels
     }
 
-    unsafe fn pixel_data_mut(&mut self) -> *mut u8 {
+    fn pixel_bytes_mut(&mut self) -> &mut [u8] {
         // Deliberately unreachable: this adapter exists only to hand
         // already-decoded pixels to `WebGpuTexture::write`, which is
         // read-only, and a shared `&[u8]` could not honour a mutable
