@@ -13,10 +13,40 @@ use alloc::collections::BTreeMap;
 /// It's a bit involved to make this work; more details can be
 /// found in the excellent guide here:
 /// <https://github.com/sunshowers/borrow-complex-key-example/blob/master/src/lib.rs>
-#[derive(Copy, Clone, Debug, PartialEq, Hash, Eq, Ord, PartialOrd)]
+#[derive(Copy, Clone, Debug, PartialEq, Hash, Eq)]
 pub enum BorrowedKey<'a> {
     Value(&'a Value),
     Str(&'a str),
+}
+
+/// Where a string stands among the other values: the same place `Value` puts
+/// `Value::String` (after `Null` and `Bool`, before everything else), so that
+/// looking a key up by a borrowed string walks the map the way it was built.
+fn compare_str_with_value(text: &str, value: &Value) -> Ordering {
+    match value {
+        Value::String(other) => text.cmp(other.as_str()),
+        Value::Null | Value::Bool(_) => Ordering::Greater,
+        Value::Array(_) | Value::Object(_) | Value::U64(_) | Value::I64(_) | Value::F64(_) => {
+            Ordering::Less
+        }
+    }
+}
+
+impl<'a> Ord for BorrowedKey<'a> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (BorrowedKey::Str(a), BorrowedKey::Str(b)) => a.cmp(b),
+            (BorrowedKey::Value(a), BorrowedKey::Value(b)) => a.cmp(b),
+            (BorrowedKey::Str(a), BorrowedKey::Value(b)) => compare_str_with_value(a, b),
+            (BorrowedKey::Value(a), BorrowedKey::Str(b)) => compare_str_with_value(b, a).reverse(),
+        }
+    }
+}
+
+impl<'a> PartialOrd for BorrowedKey<'a> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 pub trait ObjectKeyTrait {
@@ -88,11 +118,10 @@ impl core::fmt::Debug for Object {
     }
 }
 
+/// Ordered by what the object holds, as `Eq` is.
 impl Ord for Object {
     fn cmp(&self, other: &Self) -> Ordering {
-        let self_ptr = self as *const Self;
-        let other_ptr = other as *const Self;
-        self_ptr.cmp(&other_ptr)
+        self.inner.cmp(&other.inner)
     }
 }
 

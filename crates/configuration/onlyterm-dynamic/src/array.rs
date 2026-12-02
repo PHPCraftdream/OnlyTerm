@@ -13,11 +13,12 @@ pub struct Array {
     inner: Vec<Value>,
 }
 
+/// Ordered by what the array holds, as `Eq` is: an array that is equal to
+/// another is not less or greater than it, which is what a `BTreeMap` that has
+/// arrays among its keys needs to find one again.
 impl Ord for Array {
     fn cmp(&self, other: &Self) -> Ordering {
-        let self_ptr = self as *const Self;
-        let other_ptr = other as *const Self;
-        self_ptr.cmp(&other_ptr)
+        self.inner.cmp(&other.inner)
     }
 }
 
