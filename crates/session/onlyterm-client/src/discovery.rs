@@ -25,7 +25,7 @@ mod windows {
         CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
     };
     use winapi::um::synchapi::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
-    use winapi::um::winbase::{INFINITE, WAIT_OBJECT_0};
+    use winapi::um::winbase::{INFINITE, WAIT_ABANDONED, WAIT_OBJECT_0};
     use winapi::um::winnt::{HANDLE, PAGE_READWRITE};
 
     const MAX_NAME: usize = 1024;
@@ -157,15 +157,113 @@ mod windows {
             // SAFETY: `self.handle` is a valid sync-object HANDLE; the call
             // blocks until signaled without touching caller memory.
             let res = unsafe { WaitForSingleObject(self.handle, INFINITE) };
-            if res != WAIT_OBJECT_0 {
-                return Err(IoError::last_os_error()).context("acquire mutex");
+            match res {
+                WAIT_OBJECT_0 => {}
+                // The previous owner ended without releasing the mutex. The
+                // mutex is ours all the same, and has to be released; what it
+                // guarded may be half written, which the caller checks as it
+                // reads it.
+                WAIT_ABANDONED => {
+                    log::warn!("the mutex of the published sockets was abandoned by its owner");
+                }
+                _ => return Err(IoError::last_os_error()).context("acquire mutex"),
             }
 
-            let res = func();
-            // SAFETY: `self.handle` is a valid mutex HANDLE owned by this thread
-            // (acquired via WaitForSingleObject just above).
-            unsafe { ReleaseMutex(self.handle) };
-            res
+            // Released when this goes, whether `func` returns or panics.
+            let _held = HeldMutex(self.handle);
+            func()
+        }
+    }
+
+    /// A mutex that this thread holds, released when it goes.
+    struct HeldMutex(HANDLE);
+
+    impl Drop for HeldMutex {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid mutex HANDLE that this thread owns:
+            // it was acquired with WaitForSingleObject (a result of either
+            // WAIT_OBJECT_0 or WAIT_ABANDONED makes the caller the owner).
+            unsafe { ReleaseMutex(self.0) };
+        }
+    }
+
+    #[cfg(test)]
+    mod mutex_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+        fn unique_name() -> String {
+            format!(
+                "Local\\onlyterm-test-mutex-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            )
+        }
+
+        #[test]
+        fn a_mutex_abandoned_by_its_owner_is_acquired_and_released() {
+            let name = unique_name();
+            // A thread takes the mutex and ends without releasing it.
+            let owner = {
+                let name = name.clone();
+                std::thread::spawn(move || {
+                    let mutex = NamedMutex::new(&name).unwrap();
+                    // SAFETY: the handle is the valid mutex handle just made.
+                    let res = unsafe { WaitForSingleObject(mutex.handle, INFINITE) };
+                    assert_eq!(res, WAIT_OBJECT_0);
+                    // Dropping the handle does not release a mutex that is held.
+                })
+            };
+            owner.join().unwrap();
+
+            let mutex = NamedMutex::new(&name).unwrap();
+            assert_eq!(mutex.with_lock(|| Ok(42)).unwrap(), 42);
+
+            // And it was released: another thread can take it.
+            let other = {
+                let name = name.clone();
+                std::thread::spawn(move || {
+                    NamedMutex::new(&name).unwrap().with_lock(|| Ok(7)).unwrap()
+                })
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !other.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(other.is_finished(), "the mutex was not released");
+            assert_eq!(other.join().unwrap(), 7);
+        }
+
+        #[test]
+        fn a_panic_while_the_mutex_is_held_releases_it() {
+            let name = unique_name();
+            let mutex = NamedMutex::new(&name).unwrap();
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = mutex.with_lock::<_, ()>(|| panic!("the callback panics"));
+            }));
+            assert!(result.is_err());
+
+            // This thread still lives, and a mutex it owned would stay owned
+            // by it: another thread must be able to take it.
+            let other = {
+                let name = name.clone();
+                std::thread::spawn(move || {
+                    NamedMutex::new(&name).unwrap().with_lock(|| Ok(1)).unwrap()
+                })
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !other.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                other.is_finished(),
+                "the mutex was not released by the panic"
+            );
+            assert_eq!(other.join().unwrap(), 1);
         }
     }
 
