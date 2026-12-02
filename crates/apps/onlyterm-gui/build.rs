@@ -29,7 +29,10 @@ fn main() {
             let dest_name = exe_output_dir.join(name);
             let src_name = conhost_dir.join(name);
 
-            if !dest_name.exists() {
+            // The source is a tracked input: a new one replaces the copy that
+            // an earlier build left in the target folder.
+            println!("cargo:rerun-if-changed={}", src_name.display());
+            if needs_copy(&src_name, &dest_name) {
                 std::fs::copy(&src_name, &dest_name)
                     .context(format!(
                         "copy {} -> {}",
@@ -227,3 +230,16 @@ END
         embed_resource::compile(rcfile_name);
     }
 }
+
+/// Whether `dest` is missing, or is not what `src` is. A file that is only
+/// "there" can be an old one: `conpty.dll` and `OpenConsole.exe` come as a
+/// pair of one version, and an incremental build used to leave whichever it
+/// found.
+#[cfg(windows)]
+fn needs_copy(src: &std::path::Path, dest: &std::path::Path) -> bool {
+    match (std::fs::read(src), std::fs::read(dest)) {
+        (Ok(src), Ok(dest)) => src != dest,
+        _ => true,
+    }
+}
+

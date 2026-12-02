@@ -7,6 +7,7 @@ on:
     branches:
       - main
     paths:
+      - "**/*.pest"
       - "**/*.rs"
       - "**/Cargo.lock"
       - "**/Cargo.toml"
@@ -33,6 +34,8 @@ jobs:
     steps:
       - name: "checkout repo"
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: "Install Rust"
         uses: dtolnay/rust-toolchain@1.99.1
         with:
@@ -72,6 +75,7 @@ jobs:
         with:
           crate: "cargo-nextest"
           cache-key: "windows"
+          version: "=0.9.152"
       - name: "Test"
         shell: cmd
         run: "cargo nextest run --config .cargo/vendor.toml --all --no-fail-fast --locked"
@@ -99,6 +103,8 @@ jobs:
     steps:
       - name: "checkout repo"
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: "Download artifact"
         uses: actions/download-artifact@v8
         with:

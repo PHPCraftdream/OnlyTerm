@@ -9,6 +9,8 @@ from copy import deepcopy
 
 TRIGGER_PATHS = [
     "**/*.rs",
+    # Grammars are inputs of the build (the tmux parser is generated from one).
+    "**/*.pest",
     "**/Cargo.lock",
     "**/Cargo.toml",
     ".cargo/config.toml",
@@ -128,7 +130,11 @@ class SccacheStep(ActionStep):
 
 class CheckoutStep(ActionStep):
     def __init__(self, name="checkout repo", container=None):
-        super().__init__(name, action=f"actions/checkout@v7")
+        # The whole history: the build counts commits (`git rev-list --count
+        # HEAD`) for its version, and a shallow clone makes that 1.
+        super().__init__(
+            name, action=f"actions/checkout@v7", params={"fetch-depth": 0}
+        )
 
 
 class InstallCrateStep(ActionStep):
@@ -424,7 +430,7 @@ rustup default {toolchain}
         run = "cargo nextest run --config .cargo/vendor.toml --all --no-fail-fast --locked"
         return [
             # Install cargo-nextest
-            InstallCrateStep("cargo-nextest", key=self.name),
+            InstallCrateStep("cargo-nextest", key=self.name, version="=0.9.152"),
             # Run tests
             RunStep(name="Test", run=run, shell="cmd")
         ]
