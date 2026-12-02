@@ -47,6 +47,13 @@ def yv(v, depth=0):
     return v
 
 
+
+# A release tag is a plain name: letters, digits, dots, dashes and underscores.
+CHECK_TAG_NAME = (
+    'case "$TAG_NAME" in ""|*[!A-Za-z0-9._-]*) '
+    'echo "refusing the tag name: $TAG_NAME" >&2; exit 1;; esac'
+)
+
 class Step(object):
     def render(self, f, depth=0):
         raise NotImplementedError(repr(self))
@@ -542,18 +549,25 @@ rustup default {toolchain}
                 params={"name": self.name},
             ),
             checksum,
+            # The name of the tag is not put into the script: it comes from
+            # whoever pushed the tag, and this job can write to the releases.
+            # It goes through the environment, and is checked before it is used.
             RunStep(
                 "Create pre-release",
-                "bash ci/retry.sh bash ci/create-release.sh ${{ github.ref_name }}",
+                CHECK_TAG_NAME
+                + ' && bash ci/retry.sh bash ci/create-release.sh "$TAG_NAME"',
                 env={
                     "GITHUB_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                    "TAG_NAME": "${{ github.ref_name }}",
                 },
             ),
             RunStep(
                 "Upload to Tagged Release",
-                f"bash ci/retry.sh gh release upload --clobber ${{{{ github.ref_name }}}} {glob}",
+                CHECK_TAG_NAME
+                + f' && bash ci/retry.sh gh release upload --clobber "$TAG_NAME" {glob}',
                 env={
                     "GITHUB_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                    "TAG_NAME": "${{ github.ref_name }}",
                 },
             ),
         ]
