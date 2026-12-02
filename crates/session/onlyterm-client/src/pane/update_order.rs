@@ -4,23 +4,38 @@
 //! applied (the images it refers to), and the next update may not: applied as
 //! soon as each is ready, the older one would come after the newer and put its
 //! title, lines, size and sequence number back. It cannot be dropped either:
-//! it has changes of its own. So every update takes its place in line when it
-//! arrives, and is applied when the ones before it have been.
+//! it has changes of its own. So every update takes a place in line when it
+//! arrives, and is applied when all the ones before it are done with theirs.
+//! An update that is cancelled is done with its place as well, but does not
+//! let the ones after it pass those that are still ahead.
 
 use parking_lot::Mutex;
-use smol::channel::{bounded, Receiver, Sender};
+use std::collections::BTreeSet;
+use std::future::poll_fn;
+use std::sync::Arc;
+use std::task::{Poll, Waker};
+
+#[derive(Default)]
+struct State {
+    /// The place that the next update to arrive gets.
+    next_ticket: u64,
+    /// The place of the update that goes next: every place before it is done.
+    head: u64,
+    /// Places that are done while an earlier one is not.
+    finished: BTreeSet<u64>,
+    wakers: Vec<Waker>,
+}
 
 #[derive(Default)]
 pub(crate) struct UpdateOrder {
-    /// The signal of the update that came in last.
-    tail: Mutex<Option<Receiver<()>>>,
+    state: Arc<Mutex<State>>,
 }
 
-/// The place of one update in line. Dropping it, applied or not, lets the next
-/// update go on: an update that is cancelled does not hold up the others.
+/// The place of one update in line. Dropping it, applied or not, is being done
+/// with it.
 pub(crate) struct Turn {
-    previous: Option<Receiver<()>>,
-    _done: Sender<()>,
+    state: Arc<Mutex<State>>,
+    ticket: u64,
 }
 
 impl UpdateOrder {
@@ -28,23 +43,47 @@ impl UpdateOrder {
     /// arrives, before anything is awaited, so that the order of the calls is
     /// the order of arrival.
     pub(crate) fn enter(&self) -> Turn {
-        let (done, tail) = bounded(1);
-        let previous = self.tail.lock().replace(tail);
+        let mut state = self.state.lock();
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
         Turn {
-            previous,
-            _done: done,
+            state: Arc::clone(&self.state),
+            ticket,
         }
     }
 }
 
 impl Turn {
-    /// Returns when the updates that came in before this one are applied (or
-    /// were given up).
+    /// Returns when the updates that came in before this one are done: applied
+    /// or given up.
     pub(crate) async fn wait_for_turn(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            // Nothing is ever sent: the channel closes when the update ahead
-            // is done with its turn.
-            let _ = previous.recv().await;
+        poll_fn(|cx| {
+            let mut state = self.state.lock();
+            if state.head == self.ticket {
+                return Poll::Ready(());
+            }
+            if !state.wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
+                state.wakers.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let wakers = {
+            let mut guard = self.state.lock();
+            let state = &mut *guard;
+            state.finished.insert(self.ticket);
+            while state.finished.remove(&state.head) {
+                state.head += 1;
+            }
+            std::mem::take(&mut state.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
         }
     }
 }

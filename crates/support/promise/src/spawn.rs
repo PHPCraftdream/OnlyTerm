@@ -72,7 +72,7 @@ where
     let future = promise.get_future().expect("a new promise has its future");
     std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-            .unwrap_or_else(|panic| Err(anyhow!("thread panicked: {}", panic_message(&panic))));
+            .unwrap_or_else(|panic| Err(anyhow!("thread panicked: {}", panic_message(&*panic))));
         promise.result(result);
     });
     future
