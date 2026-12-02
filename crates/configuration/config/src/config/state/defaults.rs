@@ -423,6 +423,20 @@ pub(super) fn validate_row_or_col(value: &u16) -> Result<(), String> {
     }
 }
 
+/// The frame interval is whole milliseconds, so more than 1000 frames per
+/// second cannot be told from 1000.
+pub(super) const MAX_MAX_FPS: u64 = 1000;
+
+pub(super) fn validate_max_fps(value: &u64) -> Result<(), String> {
+    if (1..=MAX_MAX_FPS).contains(value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Illegal value {value} for max_fps; it must be between 1 and {MAX_MAX_FPS}!"
+        ))
+    }
+}
+
 pub(super) fn validate_line_height(value: &f64) -> Result<(), String> {
     if *value <= 0.0 {
         Err(format!(
