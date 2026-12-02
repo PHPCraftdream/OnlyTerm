@@ -17,6 +17,10 @@ struct Entry<K, V> {
     frequency_link: RBTreeLink,
     freq: RefCell<u16>,
     last_tick: RefCell<u32>,
+    /// Hash of `key` at insertion. The bucket the entry sits in follows from
+    /// it, and it is never recomputed: a `Hash` impl that changes or panics
+    /// must not be able to pick another bucket than the entry is linked in.
+    hash: u64,
     key: K,
     value: V,
 }
@@ -122,8 +126,16 @@ impl<K: Hash + Eq + Clone + Debug, V, S: Default + BuildHasher> LfuCache<K, V, S
         }
     }
 
+    fn hash_key<Q: Hash>(&self, k: &Q) -> u64 {
+        self.hasher.hash_one(k)
+    }
+
+    fn bucket_for_hash(&self, hash: u64) -> usize {
+        (hash as usize) % self.buckets.len()
+    }
+
     fn bucket_for_key<Q: Hash>(&self, k: &Q) -> usize {
-        (self.hasher.hash_one(k) as usize) % self.buckets.len()
+        self.bucket_for_hash(self.hash_key(k))
     }
 
     pub fn len(&self) -> usize {
@@ -146,7 +158,7 @@ impl<K: Hash + Eq + Clone + Debug, V, S: Default + BuildHasher> LfuCache<K, V, S
 
         for mut old_bucket in buckets {
             while let Some(entry) = old_bucket.pop_front() {
-                let bucket = self.bucket_for_key(&entry.key);
+                let bucket = self.bucket_for_hash(entry.hash);
                 self.buckets[bucket].push_front(entry);
             }
         }
@@ -216,11 +228,14 @@ impl<K: Hash + Eq + Clone + Debug, V, S: Default + BuildHasher> LfuCache<K, V, S
 
         let mut cursor = self.frequency_index.lower_bound_mut(Bound::Included(&0));
         if let Some(entry) = cursor.remove() {
-            let bucket = self.bucket_for_key(&entry.key);
+            let bucket = self.bucket_for_hash(entry.hash);
             // SAFETY: `entry` was just removed from `frequency_index` and is
             // still linked in `buckets[bucket]` and `recency_index`. The
-            // pointer is valid and belongs to each respective collection, and
-            // no other mutable cursor into either is outstanding.
+            // bucket comes from the hash stored at insertion, not from the
+            // key, so no user code runs between the removals and `bucket` is
+            // the one the entry was linked in. The pointer is valid and
+            // belongs to each respective collection, and no other mutable
+            // cursor into either is outstanding.
             unsafe {
                 self.buckets
                     .get_mut(bucket)
@@ -302,35 +317,39 @@ impl<K: Hash + Eq + Clone + Debug, V, S: Default + BuildHasher> LfuCache<K, V, S
         if self.cap == 0 {
             return;
         }
-        let bucket = self.bucket_for_key(&k);
+        let hash = self.hash_key(&k);
+        let bucket = self.bucket_for_hash(hash);
 
         self.tick = self.tick.wrapping_add(1);
 
-        // Remove any prior value
-        {
+        // Remove any prior value. It is dropped at the end of `put`, once the
+        // indices and `len` agree again: its `Drop` is user code.
+        let replaced = {
             let mut cursor = self
                 .buckets
                 .get_mut(bucket)
                 .expect("valid bucket index")
                 .front_mut();
+            let mut replaced = None;
             while let Some(entry) = cursor.get() {
                 if entry.key == k {
                     // SAFETY: `entry` is a live member of both `frequency_index`
                     // and `recency_index` (inserted by the original `put`). The
                     // pointer belongs to each collection and no other mutable
                     // cursor into either is outstanding. After removal the entry
-                    // is dropped below via `cursor.remove()`.
+                    // is held in `replaced` and dropped at the end of `put`.
                     unsafe {
                         self.frequency_index.cursor_mut_from_ptr(entry).remove();
                         self.recency_index.cursor_mut_from_ptr(entry).remove();
                     }
-                    cursor.remove();
+                    replaced = cursor.remove();
                     self.len -= 1;
                     break;
                 }
                 cursor.move_next();
             }
-        }
+            replaced
+        };
 
         while self.len >= self.cap {
             self.evict_one();
@@ -339,6 +358,7 @@ impl<K: Hash + Eq + Clone + Debug, V, S: Default + BuildHasher> LfuCache<K, V, S
         let entry = Rc::new(Entry {
             key: k,
             value: v,
+            hash,
             freq: RefCell::new(0),
             recency_link: LinkedListLink::new(),
             frequency_link: RBTreeLink::new(),
@@ -352,6 +372,7 @@ impl<K: Hash + Eq + Clone + Debug, V, S: Default + BuildHasher> LfuCache<K, V, S
         if self.buckets.len() < self.cap && self.len > self.buckets.len() / 2 {
             self.grow_hash();
         }
+        drop(replaced);
     }
 }
 

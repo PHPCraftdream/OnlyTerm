@@ -327,6 +327,9 @@ impl GlyphCache {
             h: decoded.image.data(),
             current_frame: *decoded.current_frame.borrow(),
         };
+        handle
+            .check_frames()
+            .context("the image data does not match the image dimensions")?;
 
         let scale_down = match allow_image {
             AllowImage::Scale(n) => Some(n),

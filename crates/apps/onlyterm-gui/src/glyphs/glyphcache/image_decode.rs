@@ -133,15 +133,12 @@ impl DecodedPixelsHandle {
 }
 
 impl BitmapImage for DecodedPixelsHandle {
-    // SAFETY: The `Arc<Vec<u8>>` owns the immutable pixel allocation for the
-    // lifetime of this handle, so its pointer remains valid while borrowed.
-    unsafe fn pixel_data(&self) -> *const u8 {
-        self.pixels.as_ptr()
+    fn pixel_bytes(&self) -> &[u8] {
+        &self.pixels
     }
 
-    // SAFETY: Decoded frame pixels are immutable and are shared with the
-    // bounded cache. Returning a mutable pointer would violate that contract.
-    unsafe fn pixel_data_mut(&mut self) -> *mut u8 {
+    // Decoded frame pixels are immutable and are shared with the bounded cache.
+    fn pixel_bytes_mut(&mut self) -> &mut [u8] {
         panic!("cannot mutate decoded frame pixels");
     }
 
@@ -150,23 +147,79 @@ impl BitmapImage for DecodedPixelsHandle {
     }
 }
 
-impl<'a> BitmapImage for DecodedImageHandle<'a> {
-    // SAFETY: Required to be `unsafe fn` by the `BitmapImage` trait contract.
-    // The returned pointer borrows pixel data held alive by `self`: the
-    // `MutexGuard` keeps the underlying `ImageDataType` pinned for the
-    // handle's lifetime, so the pointer is valid while `&self` is live.
-    // Callers must respect the `image_dimensions` bounds.
-    unsafe fn pixel_data(&self) -> *const u8 {
+impl<'a> DecodedImageHandle<'a> {
+    /// Whether the frames of this image are as large as its dimensions say. The
+    /// image may come from a mux server, and its width and height are fields of
+    /// their own, so nothing else makes them agree with the pixel data: this is
+    /// the check, before the first pixel is read.
+    pub(super) fn check_frames(&self) -> anyhow::Result<()> {
+        fn frame_len(width: u32, height: u32) -> anyhow::Result<usize> {
+            (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or_else(|| anyhow::anyhow!("a {width}x{height} image is too large"))
+        }
         match &*self.h {
-            ImageDataType::Rgba8 { data, .. } => data.as_ptr(),
-            ImageDataType::AnimRgba8 { frames, .. } => frames[self.current_frame].as_ptr(),
+            ImageDataType::Rgba8 {
+                width,
+                height,
+                data,
+                ..
+            } => {
+                let expected = frame_len(*width, *height)?;
+                anyhow::ensure!(
+                    data.len() == expected,
+                    "a {width}x{height} image has {} bytes of pixels, expected {expected}",
+                    data.len()
+                );
+            }
+            ImageDataType::AnimRgba8 {
+                width,
+                height,
+                frames,
+                durations,
+                hashes,
+            } => {
+                anyhow::ensure!(!frames.is_empty(), "an animation without frames");
+                anyhow::ensure!(
+                    frames.len() == durations.len() && frames.len() == hashes.len(),
+                    "an animation with {} frames, {} durations and {} hashes",
+                    frames.len(),
+                    durations.len(),
+                    hashes.len()
+                );
+                let expected = frame_len(*width, *height)?;
+                for (index, frame) in frames.iter().enumerate() {
+                    anyhow::ensure!(
+                        frame.len() == expected,
+                        "frame {index} of a {width}x{height} animation has {} bytes, expected {expected}",
+                        frame.len()
+                    );
+                }
+            }
+            ImageDataType::EncodedLease(_) | ImageDataType::EncodedFile(_) => {}
+        }
+        Ok(())
+    }
+}
+
+impl<'a> BitmapImage for DecodedImageHandle<'a> {
+    // The mutex guard keeps the image in place while it is borrowed. The length
+    // is not trusted here: `BitmapImage` checks it against the dimensions, and
+    // `check_frames` tells a bad image apart before it comes to that.
+    fn pixel_bytes(&self) -> &[u8] {
+        match &*self.h {
+            ImageDataType::Rgba8 { data, .. } => data,
+            ImageDataType::AnimRgba8 { frames, .. } => frames
+                .get(self.current_frame)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
             ImageDataType::EncodedLease(_) | ImageDataType::EncodedFile(_) => unreachable!(),
         }
     }
 
-    // SAFETY: Trait-mandated `unsafe fn`. This implementation always panics:
-    // decoded images are immutable, so no mutable pointer is ever produced.
-    unsafe fn pixel_data_mut(&mut self) -> *mut u8 {
+    // Decoded images are immutable.
+    fn pixel_bytes_mut(&mut self) -> &mut [u8] {
         panic!("cannot mutate DecodedImage");
     }
 
@@ -902,5 +955,112 @@ mod tests {
             state.current_frame.lease.content_id().as_hash_bytes(),
             frame_one.lease.content_id().as_hash_bytes()
         );
+    }
+
+    fn rgba(width: u32, height: u32, len: usize) -> ImageData {
+        ImageData::with_data(ImageDataType::Rgba8 {
+            data: vec![7; len],
+            width,
+            height,
+            hash: [1; 32],
+        })
+    }
+
+    fn anim(width: u32, height: u32, frame_lens: &[usize]) -> ImageData {
+        ImageData::with_data(ImageDataType::AnimRgba8 {
+            width,
+            height,
+            durations: vec![Duration::from_millis(10); frame_lens.len()],
+            frames: frame_lens.iter().map(|len| vec![9; *len]).collect(),
+            hashes: vec![[2; 32]; frame_lens.len()],
+        })
+    }
+
+    fn handle(image: &ImageData) -> DecodedImageHandle<'_> {
+        DecodedImageHandle {
+            h: image.data(),
+            current_frame: 0,
+        }
+    }
+
+    /// The width, height and pixel data of an image from a mux server are
+    /// separate fields, and nothing else makes them agree.
+    #[test]
+    fn a_still_image_must_have_the_bytes_its_dimensions_call_for() {
+        assert!(handle(&rgba(3, 2, 24)).check_frames().is_ok());
+        let short = rgba(3, 2, 23);
+        assert!(handle(&short).check_frames().is_err());
+        let long = rgba(3, 2, 25);
+        assert!(handle(&long).check_frames().is_err());
+        let empty = rgba(3, 2, 0);
+        assert!(handle(&empty).check_frames().is_err());
+    }
+
+    #[test]
+    fn dimensions_whose_byte_count_overflows_are_an_error_not_a_wrap() {
+        let image = rgba(u32::MAX, u32::MAX, 16);
+        let err = handle(&image).check_frames().unwrap_err();
+        assert!(format!("{err:#}").contains("too large"), "{err:#}");
+    }
+
+    #[test]
+    fn an_animation_must_have_equal_lists_and_frames_of_the_right_size() {
+        assert!(handle(&anim(2, 2, &[16, 16, 16])).check_frames().is_ok());
+
+        let none = anim(2, 2, &[]);
+        assert!(handle(&none).check_frames().is_err());
+
+        let bad_frame = anim(2, 2, &[16, 15, 16]);
+        let err = handle(&bad_frame).check_frames().unwrap_err();
+        assert!(format!("{err:#}").contains("frame 1"), "{err:#}");
+
+        // Lists of different lengths: the frame index would run past one of them.
+        let uneven = ImageData::with_data(ImageDataType::AnimRgba8 {
+            width: 2,
+            height: 2,
+            durations: vec![Duration::from_millis(10)],
+            frames: vec![vec![0; 16], vec![0; 16]],
+            hashes: vec![[0; 32], [0; 32]],
+        });
+        assert!(handle(&uneven).check_frames().is_err());
+    }
+
+    #[test]
+    fn a_checked_image_gives_its_pixels() {
+        let image = rgba(2, 2, 16);
+        let handle = handle(&image);
+        handle.check_frames().unwrap();
+        assert_eq!(handle.pixel_data_slice(), &[7u8; 16]);
+        assert_eq!(handle.pixels().len(), 4);
+
+        let animation = anim(1, 1, &[4, 4]);
+        let mut handle = DecodedImageHandle {
+            h: animation.data(),
+            current_frame: 1,
+        };
+        handle.check_frames().unwrap();
+        assert_eq!(handle.pixel_data_slice(), &[9u8; 4]);
+        handle.current_frame = 0;
+        assert_eq!(handle.pixel_data_slice().len(), 4);
+    }
+
+    /// Even if the check was skipped, a frame that is missing or short is a panic
+    /// at the accessor: the read never goes past the frame.
+    #[test]
+    #[should_panic(expected = "image dimensions call for")]
+    fn an_unchecked_short_frame_panics_instead_of_reading_past_it() {
+        let image = rgba(1000, 1000, 8);
+        let _ = handle(&image).pixel_data_slice();
+    }
+
+    #[test]
+    #[should_panic(expected = "image dimensions call for")]
+    fn a_frame_index_past_the_end_panics_instead_of_reading_past_it() {
+        let animation = anim(1, 1, &[4]);
+        let handle = DecodedImageHandle {
+            h: animation.data(),
+            current_frame: 5,
+        };
+        let _ = handle.pixel_data_slice();
     }
 }

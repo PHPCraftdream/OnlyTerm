@@ -6,6 +6,15 @@ use winapi::um::fileapi::*;
 use winapi::um::winsock2::{ioctlsocket, recv, send, SOCKET};
 
 impl FileDescriptor {
+    /// Take over a handle that something else owns and gives up: a `File`,
+    /// the pipe of a child process, or the standard library's own
+    /// `OwnedHandle`. See `OwnedHandle::new`.
+    pub fn new<F: Into<std::os::windows::io::OwnedHandle>>(f: F) -> Self {
+        Self {
+            handle: OwnedHandle::new(f),
+        }
+    }
+
     #[inline]
     pub(crate) fn as_stdio_impl(&self) -> Result<std::process::Stdio> {
         let duped = self.handle.try_clone()?;
