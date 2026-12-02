@@ -179,27 +179,6 @@ impl KittyImageData {
     /// of the read operaiton.
     #[cfg(feature = "kitty-shm")]
     pub fn load_data(self) -> std::io::Result<Vec<u8>> {
-        use std::io::{Read, Seek};
-        fn read_from_file(
-            path: &str,
-            data_offset: Option<u32>,
-            data_size: Option<u32>,
-        ) -> std::io::Result<Vec<u8>> {
-            let mut f = std::fs::File::open(path)?;
-            if let Some(offset) = data_offset {
-                f.seek(std::io::SeekFrom::Start(offset.into()))?;
-            }
-            if let Some(len) = data_size {
-                let mut res = vec![0u8; len as usize];
-                f.read_exact(&mut res)?;
-                Ok(res)
-            } else {
-                let mut res = vec![];
-                f.read_to_end(&mut res)?;
-                Ok(res)
-            }
-        }
-
         match self {
             Self::Direct(data) => base64_decode(data).map_err(|err| {
                 std::io::Error::new(
@@ -212,34 +191,17 @@ impl KittyImageData {
                 path,
                 data_offset,
                 data_size,
-            } => read_from_file(&path, data_offset, data_size),
+            } => read_from_file(&path, data_offset, data_size, MAX_FILE_TRANSMISSION),
             Self::TemporaryFile {
                 path,
                 data_offset,
                 data_size,
             } => {
-                let data = read_from_file(&path, data_offset, data_size)?;
-                // need to sanity check that the path looks like a reasonable
-                // temporary directory path before blindly unlinking it here.
-
-                fn looks_like_temp_path(p: &str) -> bool {
-                    if p.starts_with("/tmp/")
-                        || p.starts_with("/var/tmp/")
-                        || p.starts_with("/dev/shm/")
-                    {
-                        return true;
-                    }
-
-                    if let Ok(t) = std::env::var("TMPDIR")
-                        && p.starts_with(&t)
-                    {
-                        return true;
-                    }
-
-                    false
-                }
-
-                if looks_like_temp_path(&path) {
+                let data = read_from_file(&path, data_offset, data_size, MAX_FILE_TRANSMISSION)?;
+                // Deleting is only for a file the protocol itself made in a
+                // temporary directory; the check is on the file, not on its name
+                // as a string.
+                if may_delete_temporary_file(std::path::Path::new(&path), &temporary_dirs()) {
                     if let Err(err) = std::fs::remove_file(&path) {
                         log::error!(
                             "Unable to remove kitty image protocol temporary file {}: {:#}",
@@ -249,7 +211,7 @@ impl KittyImageData {
                     }
                 } else {
                     log::warn!(
-                        "kitty image protocol temporary file {} isn't in a known \
+                        "kitty image protocol temporary file {} isn't a protocol file in a \
                                 temporary directory; won't try to remove it",
                         path
                     );
@@ -264,6 +226,114 @@ impl KittyImageData {
             } => read_shared_memory_data(&name, data_offset, data_size),
         }
     }
+}
+
+/// The most one transmission may read from a file: the terminal's image budget
+/// is of that size, and a file that big could not be kept anyway.
+#[cfg(feature = "kitty-shm")]
+const MAX_FILE_TRANSMISSION: u64 = 256 * 1024 * 1024;
+
+/// The path that a program in the terminal (or on the far end of an ssh
+/// connection) asked to have read. It has to be a plain local path: a network
+/// path (`\\host\share`) is not opened at all, because opening it is already
+/// something that happens on the user's behalf towards another machine, and a
+/// device path is not a file.
+#[cfg(feature = "kitty-shm")]
+fn trusted_local_path(path: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "the path of an image file must be absolute",
+        ));
+    }
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+        && !matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "network and device paths are not read as image files",
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Reads at most `limit` bytes of the regular file at `path`, starting at
+/// `data_offset`: `data_size` of them, or to the end of the file. The path is
+/// checked before it is opened, the opened object before it is read, and the size
+/// before anything is allocated for it.
+#[cfg(feature = "kitty-shm")]
+fn read_from_file(
+    path: &str,
+    data_offset: Option<u32>,
+    data_size: Option<u32>,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read, Seek};
+    let mut f = std::fs::File::open(trusted_local_path(path)?)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file; refusing to read it as an image",
+        ));
+    }
+    let offset = data_offset.map_or(0, u64::from);
+    let wanted = data_size
+        .map(u64::from)
+        .unwrap_or_else(|| meta.len().saturating_sub(offset));
+    if wanted > limit {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("{wanted} bytes of image data is more than the {limit} allowed"),
+        ));
+    }
+    f.seek(std::io::SeekFrom::Start(offset))?;
+    let mut data = vec![];
+    f.take(wanted).read_to_end(&mut data)?;
+    if data_size.is_some() && (data.len() as u64) < wanted {
+        return Err(Error::from(ErrorKind::UnexpectedEof));
+    }
+    Ok(data)
+}
+
+/// Directories whose protocol temporary files may be deleted after a read.
+#[cfg(feature = "kitty-shm")]
+fn temporary_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        let mut dirs = vec![std::env::temp_dir()];
+        dirs.extend(["/tmp", "/var/tmp", "/dev/shm"].map(std::path::PathBuf::from));
+        dirs
+    }
+    #[cfg(not(unix))]
+    {
+        vec![std::env::temp_dir()]
+    }
+}
+
+/// Whether `path` is a file that the graphics protocol may have left in one of
+/// `temp_dirs`: the protocol puts `tty-graphics-protocol` in the name of such a
+/// file, and what is compared is the real location of the file (links and `..`
+/// resolved), by path components: `C:\Temporary` is not inside `C:\Temp`.
+#[cfg(feature = "kitty-shm")]
+fn may_delete_temporary_file(path: &std::path::Path, temp_dirs: &[std::path::PathBuf]) -> bool {
+    let named_by_protocol = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.contains("tty-graphics-protocol"));
+    if !named_by_protocol {
+        return false;
+    }
+    let Ok(real) = path.canonicalize() else {
+        return false;
+    };
+    temp_dirs.iter().any(|dir| {
+        dir.canonicalize()
+            .is_ok_and(|dir| real.starts_with(&dir) && real != dir)
+    })
 }
 
 #[cfg(all(feature = "kitty-shm", unix, not(target_os = "android")))]
@@ -592,5 +662,191 @@ impl KittyImageTransmit {
 
         self.compression.to_keys(keys);
         self.data.to_keys(keys);
+    }
+}
+
+#[cfg(all(test, feature = "kitty-shm"))]
+mod kitty_file_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    fn write(dir: &std::path::Path, name: &str, data: &[u8]) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    fn text(path: &std::path::Path) -> String {
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_plain_file_is_read_whole_or_in_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "a.bin", b"0123456789");
+        let path = text(&path);
+        assert_eq!(
+            read_from_file(&path, None, None, 100).unwrap(),
+            b"0123456789"
+        );
+        assert_eq!(
+            read_from_file(&path, Some(2), None, 100).unwrap(),
+            b"23456789"
+        );
+        assert_eq!(
+            read_from_file(&path, Some(2), Some(3), 100).unwrap(),
+            b"234"
+        );
+        assert_eq!(read_from_file(&path, Some(20), None, 100).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_size_past_the_end_of_the_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = text(&write(dir.path(), "a.bin", b"0123"));
+        let err = read_from_file(&path, None, Some(10), 100).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn more_than_the_limit_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = text(&write(dir.path(), "a.bin", &[7u8; 64]));
+        let err = read_from_file(&path, None, None, 10).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // The size the sender asks for counts as well, not just the file size: a
+        // few bytes of file must not make room for gigabytes.
+        let err = read_from_file(&path, None, Some(u32::MAX), 1 << 20).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_directory_is_not_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = read_from_file(&text(dir.path()), None, None, 100).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::InvalidInput | ErrorKind::PermissionDenied
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_relative_path_is_refused() {
+        let err = trusted_local_path("image.png").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    /// Opening `\\host\share\x` makes this machine log on to `host`: it must not
+    /// be something that the output of a terminal can cause.
+    #[cfg(windows)]
+    #[test]
+    fn network_and_device_paths_are_not_opened() {
+        for path in [
+            r"\\attacker\share\a.png",
+            r"\\attacker@SSL\share\a.png",
+            r"\\?\UNC\attacker\share\a.png",
+            r"\\.\pipe\something",
+            r"\\.\COM1",
+        ] {
+            let err = trusted_local_path(path).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{path}");
+            assert!(read_from_file(path, None, None, 100).is_err(), "{path}");
+        }
+        assert!(trusted_local_path(r"C:\Users\someone\a.png").is_ok());
+    }
+
+    #[test]
+    fn only_a_protocol_file_inside_a_temp_dir_may_be_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let temp_dirs = [temp.path().to_path_buf()];
+
+        let ours = write(temp.path(), "x-tty-graphics-protocol-1", b"x");
+        assert!(may_delete_temporary_file(&ours, &temp_dirs));
+
+        // Right name, wrong place.
+        let outside = write(elsewhere.path(), "x-tty-graphics-protocol-1", b"x");
+        assert!(!may_delete_temporary_file(&outside, &temp_dirs));
+
+        // Right place, not a protocol file.
+        let other = write(temp.path(), "document.txt", b"x");
+        assert!(!may_delete_temporary_file(&other, &temp_dirs));
+
+        // A path that only starts out inside the temp dir.
+        std::fs::create_dir(temp.path().join("sub")).unwrap();
+        let escaping = temp
+            .path()
+            .join("sub")
+            .join("..")
+            .join("..")
+            .join(elsewhere.path().file_name().unwrap())
+            .join("x-tty-graphics-protocol-1");
+        assert!(!may_delete_temporary_file(&escaping, &temp_dirs));
+
+        // A file that does not exist is not deleted.
+        assert!(!may_delete_temporary_file(
+            &temp.path().join("x-tty-graphics-protocol-2"),
+            &temp_dirs
+        ));
+        // Nor is the temp dir itself.
+        assert!(!may_delete_temporary_file(temp.path(), &temp_dirs));
+    }
+
+    /// The sibling whose name only begins like the temp dir is not inside it.
+    #[test]
+    fn a_directory_that_only_shares_the_start_of_the_name_is_not_inside() {
+        let parent = tempfile::tempdir().unwrap();
+        let temp = parent.path().join("Temp");
+        let lookalike = parent.path().join("Temporary");
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::create_dir(&lookalike).unwrap();
+        let file = write(&lookalike, "x-tty-graphics-protocol-1", b"x");
+        assert!(!may_delete_temporary_file(&file, &[temp]));
+    }
+
+    #[test]
+    fn a_temporary_file_is_read_and_removed_only_when_it_may_be() {
+        // Under the real temp dir: the one place load_data deletes from.
+        let marked = tempfile::Builder::new()
+            .prefix("onlyterm-test-tty-graphics-protocol-")
+            .tempfile()
+            .unwrap();
+        std::fs::write(marked.path(), b"image").unwrap();
+        let (_, marked_path) = marked.keep().unwrap();
+        let data = KittyImageData::TemporaryFile {
+            path: text(&marked_path),
+            data_offset: None,
+            data_size: None,
+        }
+        .load_data()
+        .unwrap();
+        assert_eq!(data, b"image");
+        assert!(
+            !marked_path.exists(),
+            "the protocol's temporary file is removed"
+        );
+
+        let plain = tempfile::Builder::new()
+            .prefix("onlyterm-test-keep-")
+            .tempfile()
+            .unwrap();
+        std::fs::write(plain.path(), b"image").unwrap();
+        let (_, plain_path) = plain.keep().unwrap();
+        let data = KittyImageData::TemporaryFile {
+            path: text(&plain_path),
+            data_offset: None,
+            data_size: None,
+        }
+        .load_data()
+        .unwrap();
+        assert_eq!(data, b"image");
+        assert!(
+            plain_path.exists(),
+            "a file that is not the protocol's stays"
+        );
+        std::fs::remove_file(plain_path).unwrap();
     }
 }

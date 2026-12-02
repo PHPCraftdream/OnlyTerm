@@ -1,4 +1,5 @@
 use crate::bridge::spawn_bridge_to_local_stream;
+use crate::peer::verify_peer_process;
 use anyhow::Context;
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -63,6 +64,9 @@ pub struct RendezvousListener {
     listener: TcpListener,
     port: u16,
     token: String,
+    /// The one process that may connect: the elevated child that was started
+    /// for this rendezvous. See `expect_peer_process`.
+    expected_peer: Option<u32>,
 }
 
 impl RendezvousListener {
@@ -82,7 +86,18 @@ impl RendezvousListener {
             listener,
             port,
             token,
+            expected_peer: None,
         })
+    }
+
+    /// Only accepts a connection from process `pid`. The token alone is not an
+    /// identity: it is on the command line of the elevated child, which other
+    /// processes of the same user can read. The system says which process owns
+    /// the other end of a connection, and a process cannot choose that. A
+    /// connection from any other process is refused before anything is read
+    /// from it. Set this once the process is known, before `accept`.
+    pub fn expect_peer_process(&mut self, pid: u32) {
+        self.expected_peer = Some(pid);
     }
 
     pub fn port(&self) -> u16 {
@@ -124,7 +139,10 @@ impl RendezvousListener {
             }
 
             match self.listener.accept() {
-                Ok((stream, _addr)) => match self.complete_handshake(stream) {
+                Ok((stream, _addr)) => match self
+                    .check_peer(&stream)
+                    .and_then(|()| self.complete_handshake(stream))
+                {
                     Ok(ws) => return spawn_bridge_to_local_stream(ws),
                     Err(err) => {
                         log::warn!(
@@ -139,6 +157,14 @@ impl RendezvousListener {
                 }
                 Err(e) => return Err(e).context("accepting rendezvous connection"),
             }
+        }
+    }
+
+    fn check_peer(&self, stream: &TcpStream) -> anyhow::Result<()> {
+        match self.expected_peer {
+            Some(pid) => verify_peer_process(stream, pid)
+                .context("the connection is not from the elevated process that was started"),
+            None => Ok(()),
         }
     }
 
@@ -204,8 +230,25 @@ impl Callback for TokenCallback {
 /// (`onlyterm-mux-server --single-pane --connect-ws ...`), never from the
 /// GUI.
 pub fn connect_and_bridge(port: u16, token: &str) -> anyhow::Result<onlyterm_uds::UnixStream> {
+    connect_and_bridge_to(port, token, None)
+}
+
+/// Like `connect_and_bridge`, and with `expected_server` set, only goes on if
+/// the process that listens on the port is that process: the GUI that started
+/// this one. Whoever else listens (a process that took the port once the GUI had
+/// given it up, or before) gets neither the token nor the shell.
+pub fn connect_and_bridge_to(
+    port: u16,
+    token: &str,
+    expected_server: Option<u32>,
+) -> anyhow::Result<onlyterm_uds::UnixStream> {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .with_context(|| format!("connecting to rendezvous server on port {port}"))?;
+    if let Some(pid) = expected_server {
+        // Before anything is sent: the token must not go to a stranger.
+        verify_peer_process(&stream, pid)
+            .context("the rendezvous port is not served by the GUI that started this process")?;
+    }
     // See the matching timeouts in `RendezvousListener::complete_handshake`:
     // bounds the blocking handshake read/write so a stalled/broken
     // handshake fails fast instead of hanging this call forever.

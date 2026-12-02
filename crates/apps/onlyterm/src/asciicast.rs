@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use termwiz::escape::parser::Parser as TWParser;
 use termwiz::escape::Action;
@@ -121,6 +121,54 @@ pub struct Theme {
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct Event(pub f32, pub String, pub String);
+
+/// Parses an event line. `number` counts from 1; the header is line 1.
+fn parse_event(line: &str, number: usize) -> anyhow::Result<Event> {
+    serde_json::from_str(line).with_context(|| format!("parsing the event on line {number}"))
+}
+
+/// The longest offset an event may have, about 100 years. Past that the replay
+/// would wait for ever, and what an `Instant` can hold depends on the system.
+const MAX_OFFSET_SECONDS: f32 = 3.2e9;
+
+/// The moment of an event: its offset in seconds from `start`. The offset comes
+/// from the file: negative, not-a-number or huge values are errors, not panics.
+fn event_time(start: Instant, seconds: f32) -> anyhow::Result<Instant> {
+    let offset = Duration::try_from_secs_f32(seconds)
+        .map_err(|err| anyhow::anyhow!("invalid time offset {seconds}: {err}"))?;
+    anyhow::ensure!(
+        seconds <= MAX_OFFSET_SECONDS,
+        "time offset {seconds} is too large"
+    );
+    start
+        .checked_add(offset)
+        .ok_or_else(|| anyhow::anyhow!("time offset {seconds} is too large"))
+}
+
+/// The actions of the output that was sent, for `--explain`. Parsing is work
+/// and memory that grows with the recording, so it only happens when asked for.
+struct SentLog {
+    enabled: bool,
+    parser: TWParser,
+    actions: Vec<Action>,
+}
+
+impl SentLog {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            parser: TWParser::new(),
+            actions: vec![],
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.enabled {
+            let actions = &mut self.actions;
+            self.parser.parse(bytes, |act| actions.push(act));
+        }
+    }
+}
 
 impl Event {
     fn log_output<W: Write>(mut w: W, elapsed: f32, output: &str) -> std::io::Result<()> {
@@ -264,8 +312,157 @@ enum Message {
     Stdin(Vec<u8>),
     /// Output from the child tty
     Stdout(Vec<u8>),
+    /// The output of the child tty has ended (end of file, or a read error).
+    /// This is not the same as the child exiting: output can still be on its
+    /// way after the child's exit status arrives, and the other way round.
+    OutputEnded,
     /// Child process terminated
     Terminated(portable_pty::ExitStatus),
+}
+
+/// How long the rest of the output of an exited child is waited for.
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What a recording does with the messages of a session.
+trait Session {
+    /// Input from the user, for a child that is still running.
+    fn stdin(&mut self, data: &[u8]) -> anyhow::Result<()>;
+    fn stdout(&mut self, data: Vec<u8>) -> anyhow::Result<()>;
+    /// The child has exited. Its output may still be on its way: close the
+    /// pty here, so that the output ends.
+    fn child_exited(&mut self);
+}
+
+/// Handles messages until the child has exited *and* its output has ended, so
+/// that the last output is not lost to an exit status that arrives first.
+/// After the exit, the end of the output is waited for at most `drain`.
+/// Returns the exit status, if the child exited.
+fn run_session(
+    rx: &Receiver<Message>,
+    session: &mut impl Session,
+    drain: Duration,
+) -> anyhow::Result<Option<portable_pty::ExitStatus>> {
+    let mut status = None;
+    let mut output_ended = false;
+    let mut deadline = None;
+    while !(status.is_some() && output_ended) {
+        let msg = match deadline {
+            None => match rx.recv() {
+                Ok(msg) => msg,
+                Err(_) => break,
+            },
+            Some(deadline) => {
+                match rx.recv_timeout(Instant::now().saturating_duration_since(deadline)) {
+                    Ok(msg) => msg,
+                    Err(RecvTimeoutError::Timeout) => {
+                        eprintln!("*** Gave up waiting for the end of the output");
+                        break;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        };
+        match msg {
+            Message::Stdin(data) => {
+                if status.is_none() {
+                    session.stdin(&data)?;
+                }
+            }
+            Message::Stdout(data) => session.stdout(data)?,
+            Message::OutputEnded => output_ended = true,
+            Message::Terminated(exit) => {
+                status = Some(exit);
+                deadline = Some(Instant::now() + drain);
+                session.child_exited();
+            }
+        }
+    }
+    Ok(status)
+}
+
+/// Writes output to a cast file as events. JSON requires strings to be utf-8,
+/// so only valid text is written: invalid bytes are skipped, and an incomplete
+/// sequence at the end (it may straddle the buffer boundary) is held back
+/// until the next chunk.
+struct CastWriter<W: Write> {
+    out: W,
+    pending: Vec<u8>,
+}
+
+impl<W: Write> CastWriter<W> {
+    fn new(out: W) -> Self {
+        Self {
+            out,
+            pending: vec![],
+        }
+    }
+
+    fn output(&mut self, elapsed: f32, data: &[u8]) -> std::io::Result<()> {
+        self.pending.extend_from_slice(data);
+        let mut text = String::new();
+        let mut start = 0;
+        loop {
+            match std::str::from_utf8(&self.pending[start..]) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    start = self.pending.len();
+                    break;
+                }
+                Err(error) => {
+                    let valid_len = error.valid_up_to();
+                    // valid_up_to() guarantees the prefix is valid UTF-8, so this
+                    // re-validation cannot fail.
+                    let valid = std::str::from_utf8(&self.pending[start..start + valid_len])
+                        .expect("Utf8Error::valid_up_to guarantees validity");
+                    text.push_str(valid);
+                    start += valid_len;
+                    match error.error_len() {
+                        // Invalid bytes: skip them and carry on with what follows
+                        Some(invalid) => start += invalid,
+                        // Incomplete sequence at the end: wait for more bytes
+                        None => break,
+                    }
+                }
+            }
+        }
+        self.pending.drain(..start);
+        if text.is_empty() {
+            return Ok(());
+        }
+        Event::log_output(&mut self.out, elapsed, &text)
+    }
+
+    /// An incomplete sequence left at the end can never become valid: drop it.
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.pending.clear();
+        self.out.flush()
+    }
+}
+
+/// The recording of a live session.
+struct Recording<'a, W: Write> {
+    tty: &'a mut Tty,
+    cast: CastWriter<W>,
+    first_output: Instant,
+    writer: Box<dyn Write + Send>,
+    master: Option<Box<dyn portable_pty::MasterPty + Send>>,
+}
+
+impl<W: Write> Session for Recording<'_, W> {
+    fn stdin(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        Ok(self.writer.write_all(data)?)
+    }
+
+    fn stdout(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
+        let elapsed = self.first_output.elapsed().as_secs_f32();
+        self.tty.write_all(&data)?;
+        Ok(self.cast.output(elapsed, &data)?)
+    }
+
+    fn child_exited(&mut self) {
+        // Closing the pty makes the pending output arrive, then end.
+        self.master.take();
+    }
 }
 
 #[derive(Debug, Parser, Clone)]
@@ -341,14 +538,16 @@ impl RecordCommand {
             let tx = tx.clone();
             std::thread::spawn(move || -> anyhow::Result<()> {
                 let mut buf = [0u8; 8192];
-                loop {
-                    let size = child_output.read(&mut buf)?;
-                    if size == 0 {
-                        break;
+                let result = loop {
+                    match child_output.read(&mut buf) {
+                        Ok(0) => break Ok(()),
+                        Ok(size) => tx.send(Message::Stdout(buf[0..size].to_vec()))?,
+                        Err(err) => break Err(err),
                     }
-                    tx.send(Message::Stdout(buf[0..size].to_vec()))?;
-                }
-                Ok(())
+                };
+                // Always announced: the recording waits for it after the exit.
+                tx.send(Message::OutputEnded).ok();
+                Ok(result?)
             });
         }
 
@@ -377,59 +576,26 @@ impl RecordCommand {
             });
         }
 
-        let mut child_status = None;
         let first_output = Instant::now();
-        let mut buffer = vec![];
-        let mut writer = pair.master.take_writer()?;
-
-        for msg in rx {
-            match msg {
-                Message::Stdin(data) => {
-                    writer.write_all(&data)?;
-                }
-                Message::Stdout(mut data) => {
-                    let elapsed = first_output.elapsed().as_secs_f32();
-                    tty.write_all(&data)?;
-
-                    // The end of the data may be an incomplete utf8 sequence
-                    // that straddles the buffer boundary.  JSON requires strings
-                    // to be utf-8 so we need to send the currently-valid portions
-                    // through to the .cast file and buffer up the remainder
-                    buffer.append(&mut data);
-                    match std::str::from_utf8(&buffer) {
-                        Ok(valid) => {
-                            Event::log_output(&mut cast_file, elapsed, valid)?;
-                            buffer.clear();
-                        }
-                        Err(error) => {
-                            let valid_len = error.valid_up_to();
-                            // valid_up_to() guarantees buffer[..valid_len] is valid
-                            // UTF-8, so this re-validation cannot fail; it replaces the
-                            // previous from_utf8_unchecked that merely *assumed* that
-                            // invariant and would be UB if it ever did not hold.
-                            let valid = std::str::from_utf8(&buffer[..valid_len])
-                                .expect("Utf8Error::valid_up_to guarantees validity");
-                            Event::log_output(&mut cast_file, elapsed, valid)?;
-
-                            buffer.drain(0..valid_len);
-
-                            if let Some(invalid_sequence_length) = error.error_len() {
-                                // Invalid sequence: skip it
-                                buffer.drain(0..invalid_sequence_length);
-                            }
-                        }
-                    }
-                }
-                Message::Terminated(status) => {
-                    child_status.replace(status);
-                    break;
-                }
-            }
-        }
+        let writer = pair.master.take_writer()?;
+        let child_status = {
+            let mut recording = Recording {
+                tty: &mut tty,
+                cast: CastWriter::new(&mut cast_file),
+                first_output,
+                writer,
+                master: Some(pair.master),
+            };
+            let status = run_session(&rx, &mut recording, OUTPUT_DRAIN_TIMEOUT);
+            // Flushed even when the session failed: keep what was recorded.
+            let flushed = recording.cast.finish();
+            let status = status?;
+            flushed?;
+            status
+        };
 
         tty.set_cooked()?;
         eprintln!("Child status: {:?}", child_status);
-        cast_file.flush()?;
         eprintln!("*** Finished recording to {}", cast_file_name.display());
 
         Ok(())
@@ -467,9 +633,9 @@ impl PlayCommand {
         let header: Header = serde_json::from_str(&header_line).context("parsing Header")?;
 
         if self.cat {
-            for line in cast_file.lines() {
+            for (index, line) in cast_file.lines().enumerate() {
                 let line = line?;
-                let event: Event = serde_json::from_str(&line)?;
+                let event = parse_event(&line, index + 2)?;
                 if event.1 != "o" {
                     continue;
                 }
@@ -480,17 +646,16 @@ impl PlayCommand {
         }
 
         let (tx, rx) = channel();
-        let mut sent_parser = TWParser::new();
-        let mut sent_actions = vec![];
+        let mut sent = SentLog::new(self.explain || self.explain_only);
 
         if self.explain_only {
-            for line in cast_file.lines() {
+            for (index, line) in cast_file.lines().enumerate() {
                 let line = line?;
-                let event: Event = serde_json::from_str(&line)?;
+                let event = parse_event(&line, index + 2)?;
                 if event.1 != "o" {
                     continue;
                 }
-                sent_parser.parse(event.2.as_bytes(), |act| sent_actions.push(act));
+                sent.feed(event.2.as_bytes());
             }
             drop(tx);
         } else {
@@ -529,18 +694,19 @@ impl PlayCommand {
 
             let start = Instant::now();
 
-            for line in cast_file.lines() {
+            for (index, line) in cast_file.lines().enumerate() {
                 let line = line?;
-                let event: Event = serde_json::from_str(&line)?;
+                let event = parse_event(&line, index + 2)?;
                 if event.1 != "o" {
                     continue;
                 }
-                let target = start + Duration::from_secs_f32(event.0);
+                let target = event_time(start, event.0)
+                    .with_context(|| format!("event on line {}", index + 2))?;
                 let duration = target.saturating_duration_since(Instant::now());
                 std::thread::sleep(duration);
 
                 tty.write_all(event.2.as_bytes())?;
-                sent_parser.parse(event.2.as_bytes(), |act| sent_actions.push(act));
+                sent.feed(event.2.as_bytes());
             }
 
             std::thread::sleep(Duration::from_millis(100));
@@ -550,7 +716,7 @@ impl PlayCommand {
 
         if self.explain || self.explain_only {
             println!("> SENT");
-            for s in summarize(sent_actions) {
+            for s in summarize(sent.actions) {
                 println!("\t{:?}", s);
             }
         }
@@ -606,4 +772,226 @@ fn summarize(actions: Vec<Action>) -> Vec<Summarized> {
         res.push(Summarized::Print(print.escape_default().to_string()));
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portable_pty::ExitStatus;
+    use std::sync::mpsc::channel;
+
+    /// Records what a session was told, in order.
+    #[derive(Default)]
+    struct Log {
+        stdin: Vec<Vec<u8>>,
+        stdout: Vec<Vec<u8>>,
+        exited: usize,
+    }
+
+    impl Session for Log {
+        fn stdin(&mut self, data: &[u8]) -> anyhow::Result<()> {
+            self.stdin.push(data.to_vec());
+            Ok(())
+        }
+        fn stdout(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
+            self.stdout.push(data);
+            Ok(())
+        }
+        fn child_exited(&mut self) {
+            self.exited += 1;
+        }
+    }
+
+    fn status() -> Message {
+        Message::Terminated(ExitStatus::with_exit_code(0))
+    }
+
+    fn out(text: &str) -> Message {
+        Message::Stdout(text.as_bytes().to_vec())
+    }
+
+    fn run(messages: Vec<Message>, drain: Duration) -> (Log, Option<ExitStatus>) {
+        let (tx, rx) = channel();
+        for message in messages {
+            tx.send(message).unwrap();
+        }
+        // `tx` stays alive, like the stdin thread's sender: the end of the
+        // session must come from the messages, not from a closed channel.
+        let mut log = Log::default();
+        let status = run_session(&rx, &mut log, drain).unwrap();
+        drop(tx);
+        (log, status)
+    }
+
+    #[test]
+    fn output_that_arrives_after_the_exit_status_is_kept() {
+        let (log, status) = run(
+            vec![
+                out("first"),
+                status(),
+                out("last line"),
+                Message::OutputEnded,
+            ],
+            Duration::from_secs(30),
+        );
+        assert!(status.unwrap().success());
+        assert_eq!(log.stdout, vec![b"first".to_vec(), b"last line".to_vec()]);
+        assert_eq!(log.exited, 1);
+    }
+
+    #[test]
+    fn the_end_of_the_output_before_the_exit_status_finishes_normally() {
+        let (log, status) = run(
+            vec![out("all"), Message::OutputEnded, status()],
+            Duration::from_secs(30),
+        );
+        assert!(status.is_some());
+        assert_eq!(log.stdout, vec![b"all".to_vec()]);
+    }
+
+    #[test]
+    fn an_exit_without_the_end_of_the_output_gives_up_after_the_drain_time() {
+        let started = Instant::now();
+        let (log, status) = run(vec![out("some"), status()], Duration::from_millis(50));
+        assert!(status.is_some());
+        assert_eq!(log.stdout, vec![b"some".to_vec()]);
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn input_after_the_exit_is_not_sent_to_the_child() {
+        let (log, _) = run(
+            vec![
+                Message::Stdin(b"before".to_vec()),
+                status(),
+                Message::Stdin(b"after".to_vec()),
+                Message::OutputEnded,
+            ],
+            Duration::from_secs(30),
+        );
+        assert_eq!(log.stdin, vec![b"before".to_vec()]);
+    }
+
+    #[test]
+    fn a_closed_channel_without_an_exit_ends_the_session() {
+        let (tx, rx) = channel();
+        tx.send(out("x")).unwrap();
+        drop(tx);
+        let mut log = Log::default();
+        let status = run_session(&rx, &mut log, Duration::from_secs(30)).unwrap();
+        assert!(status.is_none());
+        assert_eq!(log.stdout.len(), 1);
+    }
+
+    fn events(cast: &[u8]) -> Vec<Event> {
+        std::str::from_utf8(cast)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn valid_text_after_an_invalid_byte_is_written_in_the_same_chunk() {
+        let mut cast = vec![];
+        let mut writer = CastWriter::new(&mut cast);
+        writer.output(1.0, b"A\xffB").unwrap();
+        writer.finish().unwrap();
+        let events = events(&cast);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].2, "AB");
+    }
+
+    #[test]
+    fn several_invalid_bytes_in_a_row_are_all_skipped() {
+        let mut cast = vec![];
+        let mut writer = CastWriter::new(&mut cast);
+        writer.output(0.5, b"\xff\xfeX\xffY\xfe").unwrap();
+        writer.finish().unwrap();
+        assert_eq!(events(&cast)[0].2, "XY");
+    }
+
+    #[test]
+    fn a_sequence_split_across_chunks_is_joined() {
+        let mut cast = vec![];
+        let mut writer = CastWriter::new(&mut cast);
+        let bytes = "é".as_bytes();
+        writer.output(1.0, &[b'a', bytes[0]]).unwrap();
+        writer.output(2.0, &[bytes[1], b'b']).unwrap();
+        writer.finish().unwrap();
+        let events = events(&cast);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].2, "a");
+        assert_eq!(events[1].2, "éb");
+    }
+
+    #[test]
+    fn an_invalid_byte_then_an_incomplete_sequence_keeps_only_the_incomplete_part() {
+        let mut cast = vec![];
+        let mut writer = CastWriter::new(&mut cast);
+        let bytes = "é".as_bytes();
+        writer.output(1.0, &[b'a', 0xff, b'b', bytes[0]]).unwrap();
+        writer.output(2.0, &[bytes[1]]).unwrap();
+        writer.finish().unwrap();
+        let events = events(&cast);
+        assert_eq!(events[0].2, "ab");
+        assert_eq!(events[1].2, "é");
+    }
+
+    #[test]
+    fn an_incomplete_sequence_at_the_very_end_is_dropped() {
+        let mut cast = vec![];
+        let mut writer = CastWriter::new(&mut cast);
+        writer.output(1.0, &[b'a', "é".as_bytes()[0]]).unwrap();
+        writer.finish().unwrap();
+        let events = events(&cast);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].2, "a");
+    }
+
+    #[test]
+    fn only_invalid_bytes_write_nothing() {
+        let mut cast = vec![];
+        let mut writer = CastWriter::new(&mut cast);
+        writer.output(1.0, b"\xff\xff").unwrap();
+        writer.finish().unwrap();
+        assert!(cast.is_empty());
+    }
+
+    #[test]
+    fn replay_keeps_no_actions_unless_it_explains() {
+        let mut quiet = SentLog::new(false);
+        quiet.feed(b"hello \x1b[1mworld\x1b[0m");
+        assert!(quiet.actions.is_empty());
+
+        let mut explained = SentLog::new(true);
+        explained.feed(b"hello \x1b[1mworld\x1b[0m");
+        assert!(!explained.actions.is_empty());
+    }
+
+    #[test]
+    fn a_normal_time_offset_is_added_to_the_start() {
+        let start = Instant::now();
+        assert_eq!(
+            event_time(start, 1.5).unwrap(),
+            start + Duration::from_millis(1500)
+        );
+        assert_eq!(event_time(start, 0.0).unwrap(), start);
+        assert!(event_time(start, 1e9).is_ok());
+    }
+
+    #[test]
+    fn a_bad_time_offset_is_an_error_not_a_panic() {
+        let start = Instant::now();
+        for bad in [-1.0, f32::NAN, f32::INFINITY, f32::MAX, 1e19, 1e10] {
+            assert!(event_time(start, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_bad_event_line_names_its_line_number() {
+        let err = parse_event("not json", 7).unwrap_err();
+        assert!(format!("{err:#}").contains("line 7"), "{err:#}");
+        assert!(parse_event(r#"[0.5,"o","x"]"#, 2).is_ok());
+    }
 }

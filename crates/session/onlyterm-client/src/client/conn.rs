@@ -85,7 +85,7 @@ pub fn unix_connect_with_retry(
                 cmd.stderr(std::process::Stdio::inherit());
                 let mut child = cmd
                     .spawn()
-                    .with_context(|| format!("spawning proxy command {:?}", cmd))?;
+                    .with_context(|| format!("spawning proxy command {:?}", argv))?;
 
                 // Put the non-elevated proxy_command child into a Job Object
                 // configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. This ensures
@@ -122,8 +122,9 @@ pub fn unix_connect_with_retry(
                             error.take();
                         }
                         Err(err) => {
-                            error =
-                                Some(Err(err).context(format!("spawning proxy command {:?}", cmd)));
+                            error = Some(
+                                Err(err).context(format!("spawning proxy command {:?}", argv)),
+                            );
                             continue;
                         }
                     }
@@ -303,5 +304,30 @@ impl Reconnectable {
         let stream: Box<dyn AsyncReadAndWrite> = Box::new(Async::new(stream)?);
         self.stream.replace(stream);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// The environment of a proxy command holds tokens and credentials (see
+    /// `UnixTarget::Proxy`); a failure to start it is reported with its command
+    /// line only, never with those values.
+    #[test]
+    fn a_proxy_that_cannot_start_does_not_report_its_environment() {
+        let target = UnixTarget::Proxy {
+            argv: vec!["onlyterm-no-such-proxy-program".to_string()],
+            env: HashMap::from([("PROXY_TOKEN".to_string(), "hunter2-secret".to_string())]),
+        };
+        let err = match unix_connect_with_retry(&target, false, Some(1)) {
+            Err(err) => err,
+            Ok(_) => panic!("a missing program cannot be started"),
+        };
+        let text = format!("{err:#}");
+        assert!(text.contains("onlyterm-no-such-proxy-program"), "{text}");
+        assert!(!text.contains("hunter2-secret"), "{text}");
+        assert!(!text.contains("PROXY_TOKEN"), "{text}");
     }
 }

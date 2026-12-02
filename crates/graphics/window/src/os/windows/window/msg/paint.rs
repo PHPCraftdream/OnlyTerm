@@ -155,9 +155,9 @@ pub(in crate::os::windows::window) unsafe fn wm_paint(
 
     inner.paint_throttled = true;
     let window_id = inner.hwnd;
-    let max_fps = inner.config.max_fps;
+    let frame_interval_ms = inner.config.min_frame_interval_ms();
     onlyterm_promise::spawn::spawn(async move {
-        async_io::Timer::after(std::time::Duration::from_millis(1000 / max_fps)).await;
+        async_io::Timer::after(std::time::Duration::from_millis(frame_interval_ms)).await;
         Connection::with_window_inner(window_id, move |inner| {
             inner.paint_throttled = false;
             if inner.invalidated {

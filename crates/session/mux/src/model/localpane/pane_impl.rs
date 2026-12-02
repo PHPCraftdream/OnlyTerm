@@ -354,7 +354,12 @@ impl Pane for LocalPane {
                     // this code did) would silently skip the soft signal
                     // on that path even though writing to `taken_writer`
                     // is still meaningful.
-                    if detached_session {
+                    // A serial port has no process to interrupt: the byte would
+                    // reach the device, and the grace period would hold the port.
+                    let interrupts = taken_pty
+                        .as_ref()
+                        .is_none_or(|pty| pty.interrupts_on_close());
+                    if detached_session || !interrupts {
                         // A console Ctrl+C would also interrupt protected processes.
                         drop(taken_pty);
                         drop(taken_writer);
@@ -531,7 +536,7 @@ impl Pane for LocalPane {
     fn key_down(&self, key: KeyCode, mods: KeyModifiers) -> Result<(), Error> {
         Mux::get().record_input_for_current_identity();
         if self.tmux_domain.lock().is_some() {
-            log::trace!("key: {:?}", key);
+            log::trace!("key down (tmux), the key itself is not logged");
             if key == KeyCode::Char('q') {
                 lock_terminal_timed(
                     &self.terminal,

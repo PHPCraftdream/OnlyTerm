@@ -97,6 +97,13 @@ pub trait MasterPty: Downcast + Send {
     /// Dropping the writer will send EOF to the slave end.
     /// It is invalid to take the writer more than once.
     fn take_writer(&self) -> Result<Box<dyn std::io::Write + Send>, Error>;
+    /// Whether closing a pane on this pty first sends Ctrl+C (0x03) to the
+    /// process at the other end, and waits a while for it to react. False
+    /// where there is no process to interrupt, eg. a serial port: the byte
+    /// would reach the connected device.
+    fn interrupts_on_close(&self) -> bool {
+        true
+    }
 }
 impl_downcast!(MasterPty);
 

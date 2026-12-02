@@ -17,15 +17,31 @@ use crate::test::MUX_TEST_GUARD;
 struct FakePane {
     id: PaneId,
     size: Mutex<TerminalSize>,
+    /// While set, `resize` refuses (the way a pty can).
+    resize_fails: std::sync::atomic::AtomicBool,
 }
 
 impl FakePane {
     #[allow(clippy::new_ret_no_self)] // test-only factory deliberately returning Arc<dyn Pane>
     fn new(id: PaneId, size: TerminalSize) -> Arc<dyn Pane> {
+        Self::concrete(id, size)
+    }
+
+    fn concrete(id: PaneId, size: TerminalSize) -> Arc<Self> {
         Arc::new(Self {
             id,
             size: Mutex::new(size),
+            resize_fails: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    fn refuse_resizes(&self) {
+        self.resize_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn size(&self) -> TerminalSize {
+        *self.size.lock()
     }
 }
 
@@ -91,6 +107,9 @@ impl Pane for FakePane {
         unimplemented!()
     }
     fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
+        if self.resize_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("resize refused");
+        }
         *self.size.lock() = size;
         Ok(())
     }
@@ -698,4 +717,79 @@ fn is_send_and_sync<T: Send + Sync>() -> bool {
 #[test]
 fn tab_is_send_and_sync() {
     assert!(is_send_and_sync::<Tab>());
+}
+
+fn full_size() -> TerminalSize {
+    TerminalSize {
+        rows: 24,
+        cols: 80,
+        pixel_width: 800,
+        pixel_height: 600,
+        dpi: 96,
+    }
+}
+
+fn plain_split(target_is_second: bool) -> SplitRequest {
+    SplitRequest {
+        direction: SplitDirection::Horizontal,
+        top_level: false,
+        target_is_second,
+        size: Default::default(),
+    }
+}
+
+/// A split whose new pane refuses to resize used to leave the tab without its
+/// layout tree: `split_and_insert` takes the tree out of the tab and returned
+/// on the error before putting it back. The existing pane must stay in the tab,
+/// at its old size, for both orders of the two panes.
+#[test]
+fn a_new_pane_that_refuses_to_resize_leaves_the_tab_as_it_was() {
+    let _guard = MUX_TEST_GUARD.lock();
+    for target_is_second in [false, true] {
+        let size = full_size();
+        let tab = Tab::new(&size);
+        let existing = FakePane::concrete(1, size);
+        tab.assign_pane(&(existing.clone() as Arc<dyn Pane>));
+
+        let new = FakePane::concrete(2, size);
+        new.refuse_resizes();
+        let result = tab.split_and_insert(0, plain_split(target_is_second), new);
+        assert!(result.is_err(), "the split must fail");
+
+        let panes = tab.iter_panes();
+        assert_eq!(panes.len(), 1, "target_is_second={target_is_second}");
+        assert_eq!(panes[0].pane.pane_id(), 1);
+        assert_eq!((panes[0].width, panes[0].height), (80, 24));
+        assert_eq!(
+            existing.size(),
+            size,
+            "the existing pane is full size again"
+        );
+
+        // The tab still works: a later split succeeds.
+        let again = tab.split_and_insert(0, plain_split(target_is_second), FakePane::new(3, size));
+        assert!(again.is_ok(), "{again:?}");
+        assert_eq!(tab.iter_panes().len(), 2);
+    }
+}
+
+/// The other refusal: the existing pane. The tree is put back as well.
+#[test]
+fn an_existing_pane_that_refuses_to_resize_stays_in_the_tab() {
+    let _guard = MUX_TEST_GUARD.lock();
+    for target_is_second in [false, true] {
+        let size = full_size();
+        let tab = Tab::new(&size);
+        let existing = FakePane::concrete(1, size);
+        tab.assign_pane(&(existing.clone() as Arc<dyn Pane>));
+        existing.refuse_resizes();
+
+        let result = tab.split_and_insert(0, plain_split(target_is_second), FakePane::new(2, size));
+        assert!(result.is_err(), "the split must fail");
+
+        let panes = tab.iter_panes();
+        assert_eq!(panes.len(), 1, "target_is_second={target_is_second}");
+        assert_eq!(panes[0].pane.pane_id(), 1);
+        assert_eq!((panes[0].width, panes[0].height), (80, 24));
+    }
 }

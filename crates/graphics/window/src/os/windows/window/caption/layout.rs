@@ -81,6 +81,28 @@ pub(super) fn top_clip(width: i32, height: i32, top: i32) -> Option<(i32, i32, i
     (top > 0 && width > 0 && height > top).then_some((top, width, height))
 }
 
+/// A window region: `(top, width, height)`, see `top_clip`.
+pub(super) type Clip = (i32, i32, i32);
+
+/// What to do with the window region after the geometry is read.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ClipStep {
+    /// Leave the region as it is.
+    Keep,
+    /// Make this the region (`None`: remove it).
+    Apply(Option<Clip>),
+}
+
+/// `now`: the wanted region, or `None` when the geometry could not be read.
+/// `applied`: the region the window has. Only a readable, different wish is
+/// acted on: an unreadable geometry must not remove a region that is needed.
+pub(super) fn clip_step(now: Option<Option<Clip>>, applied: Option<Clip>) -> ClipStep {
+    match now {
+        Some(wanted) if wanted != applied => ClipStep::Apply(wanted),
+        _ => ClipStep::Keep,
+    }
+}
+
 /// Coordinates are caption-client pixels; the desired center is the whole window.
 pub(super) fn layout(
     window_width: i32,
@@ -165,6 +187,33 @@ mod tests {
         assert_eq!(top_overhang(-8, 0), 8);
         assert_eq!(top_overhang(40, 40), 0);
         assert_eq!(top_overhang(50, 40), 0);
+    }
+
+    #[test]
+    fn an_unreadable_geometry_keeps_the_region() {
+        assert_eq!(clip_step(None, Some((8, 1640, 1016))), ClipStep::Keep);
+        assert_eq!(clip_step(None, None), ClipStep::Keep);
+    }
+
+    #[test]
+    fn the_region_already_in_place_is_kept() {
+        let clip = Some((8, 1640, 1016));
+        assert_eq!(clip_step(Some(clip), clip), ClipStep::Keep);
+        assert_eq!(clip_step(Some(None), None), ClipStep::Keep);
+    }
+
+    #[test]
+    fn a_different_wish_is_applied_including_removal() {
+        let clip = (8, 1640, 1016);
+        assert_eq!(
+            clip_step(Some(Some(clip)), None),
+            ClipStep::Apply(Some(clip))
+        );
+        assert_eq!(
+            clip_step(Some(Some((8, 1500, 900))), Some(clip)),
+            ClipStep::Apply(Some((8, 1500, 900)))
+        );
+        assert_eq!(clip_step(Some(None), Some(clip)), ClipStep::Apply(None));
     }
 
     #[test]

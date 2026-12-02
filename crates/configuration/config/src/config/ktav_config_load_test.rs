@@ -632,3 +632,62 @@ fn relative_font_dirs_resolve_against_the_config_file_directory() {
         );
     }
 }
+
+fn load_max_fps(body: &str) -> Result<Config, String> {
+    // See `CONFIG_OVERRIDES_TEST_LOCK`.
+    let _guard = CONFIG_OVERRIDES_TEST_LOCK.lock().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("onlyterm.ktav");
+    std::fs::write(&config_path, body).unwrap();
+    let path_item = PathPossibility::required(config_path);
+    match Config::try_load(&path_item, &onlyterm_dynamic::Value::default()) {
+        Err(err) => Err(format!("{err:#}")),
+        Ok(None) => panic!("a config was found at the required path"),
+        Ok(Some(loaded)) => loaded.config.map_err(|err| format!("{err:#}")),
+    }
+}
+
+/// `max_fps` divides 1000 to get the frame interval: 0 must be refused when
+/// the configuration is loaded, with a message that names the setting.
+#[test]
+fn max_fps_of_zero_is_rejected_at_load_time() {
+    let message = load_max_fps("max_fps: 0\n").expect_err("max_fps = 0 must not load");
+    assert!(
+        message.contains("max_fps") && message.contains("between 1 and 1000"),
+        "{message}"
+    );
+}
+
+/// Above 1000 the interval in whole milliseconds would be 0: no limit at all.
+#[test]
+fn max_fps_above_1000_is_rejected_at_load_time() {
+    let message = load_max_fps("max_fps: 1001\n").expect_err("max_fps = 1001 must not load");
+    assert!(
+        message.contains("max_fps") && message.contains("between 1 and 1000"),
+        "{message}"
+    );
+    assert_eq!(load_max_fps("max_fps: 1000\n").unwrap().max_fps, 1000);
+    assert_eq!(load_max_fps("max_fps: 1\n").unwrap().max_fps, 1);
+}
+
+#[test]
+fn a_valid_max_fps_loads_and_sets_the_frame_interval() {
+    let cfg = load_max_fps("max_fps: 30\n").expect("max_fps = 30 loads");
+    assert_eq!(cfg.max_fps, 30);
+    assert_eq!(cfg.min_frame_interval_ms(), 33);
+}
+
+#[test]
+fn the_frame_interval_survives_a_zero_built_in_code() {
+    let mut cfg = Config::default_config();
+    cfg.max_fps = 0;
+    assert_eq!(cfg.min_frame_interval_ms(), 1000);
+    cfg.max_fps = 1000;
+    assert_eq!(cfg.min_frame_interval_ms(), 1);
+    // Above the supported range the interval is still positive: the limit holds.
+    cfg.max_fps = 5000;
+    assert_eq!(cfg.min_frame_interval_ms(), 1);
+    cfg.max_fps = u64::MAX;
+    assert_eq!(cfg.min_frame_interval_ms(), 1);
+}

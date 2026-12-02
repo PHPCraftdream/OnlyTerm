@@ -16,5 +16,8 @@ log.workspace = true
 tungstenite.workspace = true
 onlyterm-uds.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+winapi = { workspace = true, features = ["iphlpapi", "iprtrmib", "tcpmib", "winerror", "ws2def"] }
+
 [dev-dependencies]
 onlyterm-codec = { path = "../../session/codec" }
