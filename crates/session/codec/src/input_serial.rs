@@ -1,36 +1,63 @@
 use serde::{Deserialize, Serialize};
-use std::convert::TryInto;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// InputSerial is used to sequence input requests with output events.
-/// It started life as a monotonic sequence number but evolved into
-/// the number of milliseconds since the unix epoch.
+///
+/// It only grows: one number for each input of this process. The wall clock
+/// gives two inputs of one millisecond the same number, and goes backwards when
+/// it is set, which mixed up the answers to inputs; the time that an answer
+/// took is measured on a monotonic clock where the input is sent.
 #[derive(Deserialize, Serialize, PartialEq, Eq, Debug, Clone, Copy, PartialOrd, Ord)]
 pub struct InputSerial(u64);
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
 
 impl InputSerial {
     pub const fn empty() -> Self {
         Self(0)
     }
 
-    pub fn now() -> Self {
-        std::time::SystemTime::now().into()
-    }
-
-    pub fn elapsed_millis(&self) -> u64 {
-        let now = InputSerial::now();
-        now.0 - self.0
+    /// The serial of the next input: greater than every one given before in
+    /// this process, and never `empty()`.
+    pub fn next() -> Self {
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 }
 
-impl From<std::time::SystemTime> for InputSerial {
-    fn from(val: std::time::SystemTime) -> Self {
-        let duration = val
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .expect("SystemTime before unix epoch?");
-        let millis: u64 = duration
-            .as_millis()
-            .try_into()
-            .expect("millisecond count to fit in u64");
-        InputSerial(millis)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serials_grow_and_are_never_empty() {
+        let first = InputSerial::next();
+        let second = InputSerial::next();
+        assert!(first > InputSerial::empty());
+        assert!(second > first);
+    }
+
+    #[test]
+    fn serials_are_unique_across_threads() {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| (0..1000).map(|_| InputSerial::next()).collect::<Vec<_>>())
+            })
+            .collect();
+        let mut all: Vec<_> = threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        let count = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), count);
+    }
+
+    #[test]
+    fn a_serial_goes_over_the_wire_as_its_number() {
+        let serial = InputSerial(42);
+        let (bytes, compressed) = crate::framing::serialize(&serial).unwrap();
+        let back: InputSerial = crate::framing::deserialize(bytes.as_slice(), compressed).unwrap();
+        assert_eq!(back, serial);
     }
 }
