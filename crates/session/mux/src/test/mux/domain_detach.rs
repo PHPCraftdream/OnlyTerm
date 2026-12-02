@@ -102,6 +102,8 @@ struct ProbePane {
     id: PaneId,
     domain_id: DomainId,
     windows_lock_was_free_on_kill: Mutex<Option<bool>>,
+    /// Makes `resize` fail, as a pane whose peer is gone does.
+    fail_resize: std::sync::atomic::AtomicBool,
 }
 
 impl ProbePane {
@@ -110,6 +112,7 @@ impl ProbePane {
             id: NEXT_PANE_ID.fetch_add(1, Ordering::Relaxed) as PaneId,
             domain_id,
             windows_lock_was_free_on_kill: Mutex::new(None),
+            fail_resize: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -166,6 +169,9 @@ impl Pane for ProbePane {
         unreachable!()
     }
     fn resize(&self, _size: TerminalSize) -> anyhow::Result<()> {
+        if self.fail_resize.load(Ordering::Relaxed) {
+            anyhow::bail!("the pane cannot be resized");
+        }
         Ok(())
     }
     fn key_down(&self, _key: KeyCode, _mods: KeyModifiers) -> anyhow::Result<()> {
@@ -750,5 +756,212 @@ fn panes_in_window_lists_the_panes_and_lets_go_of_the_windows() {
     // A caller that now locks the terminals must not be holding the windows.
     assert!(mux.probe_windows_try_write(), "the windows are still held");
     assert!(mux.panes_in_window(window_id + 1000).is_empty());
+    Mux::shutdown();
+}
+
+/// A domain that only has what the provided `split_pane` needs.
+struct PlainDomain;
+
+#[async_trait(?Send)]
+impl Domain for PlainDomain {
+    fn domain_id(&self) -> DomainId {
+        77
+    }
+
+    fn domain_name(&self) -> &str {
+        "plain"
+    }
+
+    async fn spawn_pane(
+        &self,
+        _size: TerminalSize,
+        _command: Option<CommandBuilder>,
+        _command_dir: Option<String>,
+    ) -> anyhow::Result<Arc<dyn Pane>> {
+        anyhow::bail!("these tests move panes, they do not spawn any")
+    }
+
+    async fn attach(&self, _window_id: Option<crate::window::WindowId>) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn state(&self) -> DomainState {
+        DomainState::Attached
+    }
+
+    fn detachable(&self) -> bool {
+        false
+    }
+
+    fn detach(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// A tab in a window of its own with these panes, all registered with the mux.
+fn registered_tab(mux: &Arc<Mux>, panes: &[&Arc<ProbePane>]) -> Arc<crate::tab::Tab> {
+    let tab = Arc::new(crate::tab::Tab::new(&TerminalSize::default()));
+    for (index, pane) in panes.iter().enumerate() {
+        let pane: Arc<dyn Pane> = Arc::clone(*pane) as Arc<dyn Pane>;
+        if index == 0 {
+            tab.assign_pane(&pane);
+        } else {
+            tab.split_and_insert(0, SplitRequest::default(), Arc::clone(&pane))
+                .expect("split should succeed");
+        }
+        mux.add_pane(&pane).unwrap();
+    }
+    mux.add_tab_no_panes(&tab);
+    let mut window = Window::new(None, None);
+    let window_id = window.window_id();
+    window.push(&tab);
+    mux.insert_window_for_test(window_id, window);
+    tab
+}
+
+fn move_pane(
+    moved: &Arc<ProbePane>,
+    into: &Arc<crate::tab::Tab>,
+    next_to: &Arc<ProbePane>,
+) -> anyhow::Result<Arc<dyn Pane>> {
+    onlyterm_promise::spawn::block_on(PlainDomain.split_pane(
+        SplitSource::MovePane(moved.pane_id()),
+        into.tab_id(),
+        next_to.pane_id(),
+        SplitRequest::default(),
+    ))
+}
+
+#[test]
+fn a_pane_is_not_moved_next_to_itself() {
+    let _test_guard = TEST_LOCK.lock();
+    let _mux_guard = MUX_TEST_GUARD.lock();
+    let mux = Arc::new(Mux::new(None));
+    Mux::set_mux(&mux);
+    let first = ProbePane::new(77);
+    let second = ProbePane::new(77);
+    let tab = registered_tab(&mux, &[&first, &second]);
+
+    let result = move_pane(&first, &tab, &first);
+
+    assert!(result.is_err());
+    assert!(tab.contains_pane(first.pane_id()), "the pane was lost");
+    assert!(tab.contains_pane(second.pane_id()));
+    assert!(mux.get_pane(first.pane_id()).is_some());
+    Mux::shutdown();
+}
+
+#[test]
+fn a_move_that_fails_leaves_the_pane_where_it_was() {
+    let _test_guard = TEST_LOCK.lock();
+    let _mux_guard = MUX_TEST_GUARD.lock();
+    let mux = Arc::new(Mux::new(None));
+    Mux::set_mux(&mux);
+    let moved = ProbePane::new(77);
+    let staying = ProbePane::new(77);
+    let target = ProbePane::new(77);
+    let source_tab = registered_tab(&mux, &[&moved, &staying]);
+    let target_tab = registered_tab(&mux, &[&target]);
+    moved.fail_resize.store(true, Ordering::Relaxed);
+
+    let result = move_pane(&moved, &target_tab, &target);
+
+    assert!(result.is_err());
+    assert!(
+        source_tab.contains_pane(moved.pane_id()),
+        "the pane was lost"
+    );
+    assert!(source_tab.contains_pane(staying.pane_id()));
+    assert!(mux.get_tab(source_tab.tab_id()).is_some());
+    Mux::shutdown();
+}
+
+#[test]
+fn a_move_takes_the_pane_out_of_its_tab_and_puts_it_in_the_other() {
+    let _test_guard = TEST_LOCK.lock();
+    let _mux_guard = MUX_TEST_GUARD.lock();
+    let mux = Arc::new(Mux::new(None));
+    Mux::set_mux(&mux);
+    let moved = ProbePane::new(77);
+    let staying = ProbePane::new(77);
+    let target = ProbePane::new(77);
+    let source_tab = registered_tab(&mux, &[&moved, &staying]);
+    let target_tab = registered_tab(&mux, &[&target]);
+
+    move_pane(&moved, &target_tab, &target).expect("the move succeeds");
+
+    assert!(!source_tab.contains_pane(moved.pane_id()));
+    assert!(source_tab.contains_pane(staying.pane_id()));
+    assert!(target_tab.contains_pane(moved.pane_id()));
+    assert!(target_tab.contains_pane(target.pane_id()));
+    Mux::shutdown();
+}
+
+#[test]
+fn moving_the_last_pane_of_a_tab_removes_the_tab() {
+    let _test_guard = TEST_LOCK.lock();
+    let _mux_guard = MUX_TEST_GUARD.lock();
+    let mux = Arc::new(Mux::new(None));
+    Mux::set_mux(&mux);
+    let moved = ProbePane::new(77);
+    let target = ProbePane::new(77);
+    let source_tab = registered_tab(&mux, &[&moved]);
+    let target_tab = registered_tab(&mux, &[&target]);
+
+    move_pane(&moved, &target_tab, &target).expect("the move succeeds");
+
+    assert!(target_tab.contains_pane(moved.pane_id()));
+    assert!(
+        mux.get_tab(source_tab.tab_id()).is_none(),
+        "the empty tab stays"
+    );
+    Mux::shutdown();
+}
+
+#[test]
+fn a_move_within_a_tab_keeps_every_pane() {
+    let _test_guard = TEST_LOCK.lock();
+    let _mux_guard = MUX_TEST_GUARD.lock();
+    let mux = Arc::new(Mux::new(None));
+    Mux::set_mux(&mux);
+    let first = ProbePane::new(77);
+    let second = ProbePane::new(77);
+    let third = ProbePane::new(77);
+    let tab = registered_tab(&mux, &[&first, &second, &third]);
+
+    move_pane(&first, &tab, &third).expect("the move succeeds");
+
+    for pane in [&first, &second, &third] {
+        assert!(tab.contains_pane(pane.pane_id()));
+    }
+    assert_eq!(tab.iter_panes_ignoring_zoom().len(), 3);
+    Mux::shutdown();
+}
+
+#[test]
+fn adjusting_the_size_towards_next_or_previous_changes_nothing() {
+    let _test_guard = TEST_LOCK.lock();
+    let _mux_guard = MUX_TEST_GUARD.lock();
+    let mux = Arc::new(Mux::new(None));
+    Mux::set_mux(&mux);
+    let first = ProbePane::new(77);
+    let second = ProbePane::new(77);
+    let tab = registered_tab(&mux, &[&first, &second]);
+    let layout = |tab: &crate::tab::Tab| -> Vec<_> {
+        tab.iter_panes_ignoring_zoom()
+            .iter()
+            .map(|p| (p.pane.pane_id(), p.width, p.height))
+            .collect()
+    };
+    let before = layout(&tab);
+
+    for direction in [
+        onlyterm_config::keyassignment::PaneDirection::Next,
+        onlyterm_config::keyassignment::PaneDirection::Prev,
+    ] {
+        tab.adjust_pane_size(direction, 3);
+    }
+
+    assert_eq!(before, layout(&tab));
     Mux::shutdown();
 }
