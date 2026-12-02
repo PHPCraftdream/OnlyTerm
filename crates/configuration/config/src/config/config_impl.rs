@@ -468,6 +468,13 @@ impl Config {
         Ok(config)
     }
 
+    /// Milliseconds between frames at `max_fps`, at least 1. The configuration
+    /// accepts `max_fps` from 1 to 1000; the clamps only protect a value built
+    /// in code (0 would divide by zero, more than 1000 would give no interval).
+    pub fn min_frame_interval_ms(&self) -> u64 {
+        (1000 / self.max_fps.max(1)).max(1)
+    }
+
     /// Check for logical conflicts in the config
     pub fn check_consistency(&self) -> anyhow::Result<()> {
         self.check_domain_consistency()?;

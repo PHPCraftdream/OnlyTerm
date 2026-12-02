@@ -12,6 +12,28 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
+### Unreleased
+
+#### Fixed
+
+* A cache size of 0 (for example `shape_cache_size = 0`) hung the GUI on the
+  first insertion; 0 now disables that cache.
+* Closing a serial-port tab kept the port open (the tab's wait and read
+  threads never ended), so the same port could not be opened again until the
+  device was unplugged. Closing the tab now ends both, and it no longer sends
+  Ctrl+C (0x03) to the connected device or waits 5 seconds before letting go
+  of the port.
+* `glyph_cache_image_cache_size = 0` is treated as 1: an animated image needs
+  its playback state to be kept, or it restarts at its first frame on every
+  paint.
+* `max_fps = 0` divided by zero when the GUI started drawing; the
+  configuration now accepts only 1 to 1000 and refuses other values with a
+  message. A value above 1000 gave a frame interval of 0 ms, that is, no limit.
+* `ratelimit_mux_line_prefetches_per_second = 0` panicked when a mux client
+  pane opened; 0 now means no limit.
+* Cache entries left unused for a very long time could skip their frequency
+  decay, and a long enough session could overflow the cache tick counter.
+
 ### v0.0.47-alpha — 2026-12-02
 
 #### Fixed

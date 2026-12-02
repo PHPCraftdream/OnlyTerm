@@ -86,3 +86,36 @@ fn pending_decode_retries_on_cache_miss_hit_and_after_first_frame() {
     assert_eq!(state, LoadState::Loaded);
     assert!(next.unwrap() > before);
 }
+
+#[test]
+fn the_image_cache_always_has_room_for_playback_state() {
+    assert_eq!(image_cache_capacity(0), 1);
+    assert_eq!(image_cache_capacity(1), 1);
+    assert_eq!(image_cache_capacity(256), 256);
+}
+
+/// With `glyph_cache_image_cache_size = 0` the cache used to hold nothing, so
+/// an animation restarted at its first frame on every paint and a decoder was
+/// started again each time. The image (with its playback state) must be there
+/// for the next paint.
+#[test]
+fn an_image_stays_cached_for_the_next_paint_when_the_configured_size_is_zero() {
+    // A local handle: no process-wide state is changed, so a test that runs in
+    // parallel cannot see (or be disturbed by) this size.
+    let mut config = onlyterm_config::Config::default_config();
+    config.glyph_cache_image_cache_size = 0;
+    let config = onlyterm_config::ConfigHandle::from_config(config);
+
+    let fonts = Rc::new(FontConfiguration::new(Some(config), 96).unwrap());
+    let mut cache = GlyphCache::new_in_memory(&fonts, 128).unwrap();
+    let image = Arc::new(ImageData::with_data(ImageDataType::new_single_frame(
+        1,
+        1,
+        vec![255, 255, 255, 255],
+    )));
+    cache.cached_image(&image, None, AllowImage::Yes).unwrap();
+    assert!(
+        cache.image_cache.get(&image.hash()).is_some(),
+        "the playback state must survive until the next paint"
+    );
+}
