@@ -14,6 +14,7 @@ use crate::termwindow::background::LoadedBackgroundLayer;
 use crate::termwindow::keyevent::KeyTableState;
 use crate::termwindow::modal::Modal;
 use crate::termwindow::render::paint::AllowImage;
+use crate::termwindow::render::timer_slot::TimerSlot;
 use crate::termwindow::render::{
     LineQuadCacheKey, LineQuadCacheValue, LineToEleShapeCacheKey, LineToElementShapeItem,
 };
@@ -467,7 +468,7 @@ pub struct TermWindow {
     /// We use this to attempt to do something reasonable
     /// if we run out of texture space
     allow_images: AllowImage,
-    scheduled_animation: RefCell<Option<Instant>>,
+    scheduled_animation: RefCell<TimerSlot>,
     /// Task #271: dedup/coalesce state for the unconditional (focus-independent)
     /// follow-up repaint scheduled when the per-tab frame-build budget
     /// (`tab_frame_build_budget_ms`) trips for a pane. `has_animation`/
@@ -478,7 +479,7 @@ pub struct TermWindow {
     /// `schedule_budget_repaint` avoid stacking a redundant timer/notify
     /// when one is already pending, the same way `scheduled_animation`
     /// dedups for the focused/animation case.
-    scheduled_budget_repaint: RefCell<Option<Instant>>,
+    scheduled_budget_repaint: RefCell<TimerSlot>,
 
     created: Instant,
 
