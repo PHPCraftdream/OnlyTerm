@@ -536,7 +536,7 @@ fn run_single_pane_mode(opts: Opt) -> anyhow::Result<()> {
         // Use Unrestricted policy because the stream can only be reached by a
         // process that inherited the exact socket handle from its parent GUI.
         init_winsock();
-        let stream = wrap_stdin_as_stream();
+        let stream = wrap_stdin_as_stream()?;
         (stream, PduPolicy::Unrestricted)
     };
 
@@ -617,17 +617,33 @@ fn init_winsock() {
 /// `cmd.stdin(b.as_stdio()?)`. On Windows, a Winsock SOCKET and a
 /// Windows HANDLE are the same underlying value, so the raw handle
 /// this process inherited as stdin IS that socket.
-fn wrap_stdin_as_stream() -> UnixStream {
-    use std::os::windows::io::{AsRawHandle, FromRawSocket};
+fn wrap_stdin_as_stream() -> anyhow::Result<UnixStream> {
+    use anyhow::Context as _;
 
-    let stdin_handle = std::io::stdin().as_raw_handle() as std::os::windows::io::RawSocket;
+    // A copy that this process owns outright: the handle itself stays owned by
+    // the standard library's `Stdin`, and wrapping it would leave two owners
+    // of one socket.
+    let stdin = filedescriptor::FileDescriptor::dup(&std::io::stdin())
+        .context("duplicating the inherited stdin")?;
+    stream_from_descriptor(stdin)
+}
 
-    // SAFETY: stdin_handle is the Winsock SOCKET inherited from the parent
-    // via socketpair() + Stdio (see above); this process took sole
-    // ownership of it at spawn time and never uses stdin for anything
-    // else, so wrapping it as a UnixStream here does not alias any other
-    // owner of the handle.
-    unsafe { UnixStream::from_raw_socket(stdin_handle) }
+/// The stream of a descriptor that is a socket. Anything else (stdin that is a
+/// console, a pipe or a file: this was started by hand, or by something that
+/// is not the GUI) is an error that says so, not a stream that fails on its
+/// first read with an error that names nothing.
+fn stream_from_descriptor(
+    descriptor: filedescriptor::FileDescriptor,
+) -> anyhow::Result<UnixStream> {
+    use std::os::windows::io::{FromRawSocket, IntoRawSocket};
+
+    anyhow::ensure!(
+        descriptor.is_socket(),
+        "the inherited stdin is not a socket: this mode is for the process that the GUI starts"
+    );
+    // SAFETY: `descriptor` owns a socket (checked above), and `into_raw_socket`
+    // gives that ownership up, so the stream is the only owner.
+    Ok(unsafe { UnixStream::from_raw_socket(descriptor.into_raw_socket()) })
 }
 
 /// Schedules the mux protocol dispatcher for the given stream, returning
@@ -953,5 +969,29 @@ mod tests {
             }
             other => panic!("expected TabEmpty(Err(..)), got {:?}", other),
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod stdin_stream_tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_becomes_a_stream() {
+        let (socket, _other) = filedescriptor::socketpair().unwrap();
+        assert!(stream_from_descriptor(socket).is_ok());
+    }
+
+    #[test]
+    fn a_file_is_refused_with_a_message() {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let err = stream_from_descriptor(filedescriptor::FileDescriptor::new(file)).unwrap_err();
+        assert!(err.to_string().contains("not a socket"), "{err}");
+    }
+
+    #[test]
+    fn a_pipe_is_refused() {
+        let pipe = filedescriptor::Pipe::new().unwrap();
+        assert!(stream_from_descriptor(pipe.read).is_err());
     }
 }

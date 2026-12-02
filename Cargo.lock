@@ -3716,6 +3716,7 @@ dependencies = [
  "cc",
  "clap",
  "embed-resource",
+ "filedescriptor",
  "log",
  "onlyterm-blob-leases",
  "onlyterm-config",

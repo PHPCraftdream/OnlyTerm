@@ -30,6 +30,7 @@ onlyterm-mux-server-impl.workspace = true
 onlyterm-gui-subcommands.workspace = true
 onlyterm-term.workspace = true
 onlyterm-uds.workspace = true
+filedescriptor.workspace = true
 
 [target."cfg(windows)".dependencies]
 winapi = { workspace=true, features = [

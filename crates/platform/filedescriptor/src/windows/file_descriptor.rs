@@ -15,6 +15,22 @@ impl FileDescriptor {
         }
     }
 
+    /// Whether this is a socket, and not a pipe, a file or a console.
+    pub fn is_socket(&self) -> bool {
+        self.handle.is_socket_handle()
+    }
+
+    /// The socket this is, or `None` if it is something else. `AsSocket` says
+    /// that it is a socket without being able to check; this does.
+    pub fn try_as_socket(&self) -> Option<BorrowedSocket<'_>> {
+        if !self.is_socket() {
+            return None;
+        }
+        // SAFETY: it is a socket, as was just checked, and it is borrowed for
+        // the lifetime of `self`, which owns it.
+        Some(unsafe { BorrowedSocket::borrow_raw(self.handle.as_raw_handle() as RawSocket) })
+    }
+
     #[inline]
     pub(crate) fn as_stdio_impl(&self) -> Result<std::process::Stdio> {
         let duped = self.handle.try_clone()?;
