@@ -329,7 +329,7 @@ pub struct Config {
     /// speculatively fetch line data.
     /// This helps to avoid saturating the link between the client
     /// and server if the server is dumping a large amount of output
-    /// to the client.
+    /// to the client. 0 means no limit.
     #[dynamic(default = "default_ratelimit_line_prefetches_per_second")]
     pub ratelimit_mux_line_prefetches_per_second: u32,
 
@@ -849,7 +849,8 @@ pub struct Config {
     #[dynamic(default = "default_true")]
     pub unzoom_on_switch_pane: bool,
 
-    #[dynamic(default = "default_max_fps")]
+    /// The most frames per second that are drawn: from 1 to 1000.
+    #[dynamic(default = "default_max_fps", validate = "validate_max_fps")]
     pub max_fps: u64,
 
     /// When true (the default), a background watchdog thread monitors the
@@ -940,6 +941,8 @@ pub struct Config {
     pub line_quad_cache_size: usize,
     #[dynamic(default = "default_line_to_ele_shape_cache_size")]
     pub line_to_ele_shape_cache_size: usize,
+    /// How many decoded images are kept, with their playback state. A value
+    /// of 0 is treated as 1: an animation needs its state to advance.
     #[dynamic(default = "default_glyph_cache_image_cache_size")]
     pub glyph_cache_image_cache_size: usize,
 

@@ -170,6 +170,7 @@ fn handle_notification(
             handler.schedule_pane_push(pane_id);
         }
         MuxNotification::PaneRemoved(pane_id) => {
+            handler.lock().unwrap().forget_pane(pane_id);
             send_pdu(
                 write_tx,
                 Pdu::PaneRemoved(onlyterm_codec::PaneRemoved { pane_id }),

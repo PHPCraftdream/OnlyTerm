@@ -653,3 +653,48 @@ fn keyboard_encoding_change_alone_produces_a_push() {
         );
     }
 }
+
+fn handler() -> SessionHandler {
+    SessionHandler::new(
+        PduSender::new(|_| Ok(())),
+        PduPolicy::Unrestricted,
+        SplitTracker::new(),
+    )
+}
+
+#[test]
+fn the_state_for_a_pane_that_is_not_there_is_not_kept() {
+    let mut handler = handler();
+
+    // A request may name any pane at all.
+    for pane_id in 0..1000 {
+        let _ = handler.per_pane_if(pane_id, || false);
+    }
+
+    assert!(handler.per_pane.is_empty());
+}
+
+#[test]
+fn the_state_for_a_pane_that_is_there_is_kept_and_shared() {
+    let mut handler = handler();
+
+    let first = handler.per_pane_if(7, || true);
+    let second = handler.per_pane_if(7, || unreachable!("it is kept already"));
+
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(handler.per_pane.len(), 1);
+}
+
+#[test]
+fn the_state_of_a_removed_pane_goes_with_it() {
+    let mut handler = handler();
+    let before = handler.per_pane_if(7, || true);
+    let other = handler.per_pane_if(8, || true);
+
+    handler.forget_pane(7);
+
+    assert_eq!(handler.per_pane.len(), 1);
+    let after = handler.per_pane_if(7, || true);
+    assert!(!Arc::ptr_eq(&before, &after), "the old state came back");
+    assert!(Arc::ptr_eq(&other, &handler.per_pane_if(8, || false)));
+}
