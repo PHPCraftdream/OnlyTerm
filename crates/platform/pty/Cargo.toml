@@ -22,7 +22,6 @@ default = []
 serde_support = ["serde"]
 
 [target."cfg(windows)".dependencies]
-bitflags.workspace = true
 lazy_static.workspace = true
 shared_library.workspace = true
 metrics.workspace = true

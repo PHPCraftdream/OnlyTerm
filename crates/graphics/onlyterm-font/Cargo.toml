@@ -18,13 +18,11 @@ vendor-noto-symbols = []
 [dependencies]
 anyhow.workspace = true
 onlyterm-config.workspace = true
-encoding_rs.workspace = true
 enum-display-derive.workspace = true
 euclid.workspace = true
 finl_unicode.workspace = true
 image.workspace = true
 lazy_static.workspace = true
-onlyterm-lfucache.workspace = true
 log.workspace = true
 memmap2.workspace = true
 metrics.workspace = true
