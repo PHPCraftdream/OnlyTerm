@@ -61,3 +61,42 @@ fn allocate_succeeds_under_normal_conditions() {
     );
     Mux::shutdown();
 }
+
+#[test]
+fn input_that_nobody_reads_does_not_pile_up() {
+    let (tx, rx) = channel::<u32>();
+    for n in 0..(INPUT_QUEUE_CAPACITY as u32 * 10) {
+        assert_eq!(offer(&tx, n), Ok(()), "a full queue is not an error");
+    }
+    assert_eq!(rx.len(), INPUT_QUEUE_CAPACITY);
+}
+
+#[test]
+fn input_that_is_read_arrives_in_order() {
+    let (tx, rx) = channel::<u32>();
+    for n in 0..10 {
+        offer(&tx, n).unwrap();
+    }
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        (0..10).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn the_oldest_input_is_kept_when_the_queue_is_full() {
+    // What a reader that comes back finds is where it left off, not a gap
+    // in the middle.
+    let (tx, rx) = channel::<u32>();
+    for n in 0..(INPUT_QUEUE_CAPACITY as u32 + 50) {
+        offer(&tx, n).unwrap();
+    }
+    assert_eq!(rx.recv().unwrap(), 0);
+}
+
+#[test]
+fn input_for_a_reader_that_is_gone_is_an_error() {
+    let (tx, rx) = channel::<u32>();
+    drop(rx);
+    assert_eq!(offer(&tx, 1), Err(NobodyReads));
+}
