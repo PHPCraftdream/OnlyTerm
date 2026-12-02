@@ -148,6 +148,63 @@ const STARTER_CONFIG: &str = "\
 ## scrollback_lines: 10000
 ";
 
+/// Writes `contents` to `path` if there is no file there; true if it did.
+/// The check and the creation are one step (`create_new`): a config that
+/// another process has just made, with its own settings, is not overwritten.
+fn create_if_missing(path: &std::path::Path, contents: &str) -> std::io::Result<bool> {
+    use std::io::Write;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            file.write_all(contents.as_bytes())?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod create_if_missing_tests {
+    use super::create_if_missing;
+
+    #[test]
+    fn a_missing_file_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ktav");
+        assert!(create_if_missing(&path, "starter").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "starter");
+    }
+
+    #[test]
+    fn a_file_that_is_there_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ktav");
+        std::fs::write(&path, "mine").unwrap();
+        assert!(!create_if_missing(&path, "starter").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+    }
+
+    #[test]
+    fn of_two_makers_one_wins_and_the_other_does_not_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ktav");
+        let made: Vec<bool> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|n| {
+                    let path = &path;
+                    scope.spawn(move || create_if_missing(path, &format!("maker {n}")).unwrap())
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(made.iter().filter(|made| **made).count(), 1);
+    }
+}
+
 /// Open the user's config file in whatever the OS associates with it,
 /// creating it from `STARTER_CONFIG` first if they don't have one yet.
 ///
@@ -160,13 +217,13 @@ fn open_config_file() -> anyhow::Result<()> {
 
     let path = onlyterm_config::Config::config_file_path();
 
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating config directory {}", parent.display()))?;
-        }
-        std::fs::write(&path, STARTER_CONFIG)
-            .with_context(|| format!("creating config file {}", path.display()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating config directory {}", parent.display()))?;
+    }
+    if create_if_missing(&path, STARTER_CONFIG)
+        .with_context(|| format!("creating config file {}", path.display()))?
+    {
         log::info!("created a starter config at {}", path.display());
     }
 
