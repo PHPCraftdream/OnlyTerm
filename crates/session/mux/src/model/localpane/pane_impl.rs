@@ -536,7 +536,7 @@ impl Pane for LocalPane {
     fn key_down(&self, key: KeyCode, mods: KeyModifiers) -> Result<(), Error> {
         Mux::get().record_input_for_current_identity();
         if self.tmux_domain.lock().is_some() {
-            log::trace!("key: {:?}", key);
+            log::trace!("key down (tmux), the key itself is not logged");
             if key == KeyCode::Char('q') {
                 lock_terminal_timed(
                     &self.terminal,

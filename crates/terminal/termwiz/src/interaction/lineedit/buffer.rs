@@ -96,30 +96,26 @@ impl LineEditBuffer {
             }
             Movement::BackwardWord(rep) => {
                 let char_indices: Vec<(usize, char)> = self.line.char_indices().collect();
-                if char_indices.is_empty() {
-                    return self.cursor;
-                }
+                // The character at the cursor; one past the last at the end of the line.
                 let mut char_position = char_indices
                     .iter()
                     .position(|(idx, _)| *idx == self.cursor)
-                    .unwrap_or(char_indices.len() - 1);
+                    .unwrap_or(char_indices.len());
 
                 for _ in 0..rep {
-                    if char_position == 0 {
-                        break;
+                    // Back over the whitespace before the cursor, then over the
+                    // word before that.
+                    while char_position > 0 && char_indices[char_position - 1].1.is_whitespace() {
+                        char_position -= 1;
                     }
-
-                    let mut found = None;
-                    for prev in (0..char_position - 1).rev() {
-                        if char_indices[prev].1.is_whitespace() {
-                            found = Some(prev + 1);
-                            break;
-                        }
+                    while char_position > 0 && !char_indices[char_position - 1].1.is_whitespace() {
+                        char_position -= 1;
                     }
-
-                    char_position = found.unwrap_or(0);
                 }
-                char_indices[char_position].0
+                char_indices
+                    .get(char_position)
+                    .map(|(idx, _)| *idx)
+                    .unwrap_or_else(|| self.line.len())
             }
             Movement::ForwardWord(rep) => {
                 let char_indices: Vec<(usize, char)> = self.line.char_indices().collect();
@@ -166,16 +162,91 @@ impl LineEditBuffer {
                 position
             }
             Movement::StartOfLine => 0,
-            Movement::EndOfLine => {
-                let mut cursor =
-                    GraphemeCursor::new(self.line.len().saturating_sub(1), self.line.len(), false);
-                if let Ok(Some(pos)) = cursor.next_boundary(&self.line, 0) {
-                    pos
-                } else {
-                    self.cursor
-                }
-            }
+            // The end of the line is always a boundary: there is nothing to scan. (A
+            // grapheme cursor started at `len - 1` panics inside a multibyte character.)
+            Movement::EndOfLine => self.line.len(),
             Movement::None => self.cursor,
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn at_end(line: &str) -> LineEditBuffer {
+        LineEditBuffer::new(line, line.len())
+    }
+
+    fn after_ctrl_w(line: &str, cursor: usize) -> (String, usize) {
+        let mut buffer = LineEditBuffer::new(line, cursor);
+        buffer.kill_text(Movement::BackwardWord(1), Movement::BackwardWord(1));
+        (buffer.get_line().to_string(), buffer.get_cursor())
+    }
+
+    #[test]
+    fn end_of_line_goes_to_the_end_of_any_text() {
+        for line in ["", "abc", "привет", "a\u{1F600}", "e\u{301}", "日本語"] {
+            let mut buffer = LineEditBuffer::new(line, 0);
+            buffer.exec_movement(Movement::EndOfLine);
+            assert_eq!(buffer.get_cursor(), line.len(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn end_of_line_from_the_middle_goes_to_the_end() {
+        let mut buffer = LineEditBuffer::new("привет мир", "привет".len());
+        buffer.exec_movement(Movement::EndOfLine);
+        assert_eq!(buffer.get_cursor(), "привет мир".len());
+    }
+
+    #[test]
+    fn kill_to_the_end_of_a_multibyte_line() {
+        let mut buffer = LineEditBuffer::new("привет мир", "привет".len());
+        buffer.kill_text(Movement::EndOfLine, Movement::None);
+        assert_eq!(buffer.get_line(), "привет");
+    }
+
+    #[test]
+    fn ctrl_w_removes_only_the_last_word() {
+        assert_eq!(after_ctrl_w("foo x", 5), ("foo ".to_string(), 4));
+        assert_eq!(after_ctrl_w("a b c", 5), ("a b ".to_string(), 4));
+        assert_eq!(after_ctrl_w("foo bar", 7), ("foo ".to_string(), 4));
+        assert_eq!(after_ctrl_w("word", 4), (String::new(), 0));
+    }
+
+    #[test]
+    fn ctrl_w_skips_trailing_whitespace_first() {
+        assert_eq!(after_ctrl_w("foo bar  ", 9), ("foo ".to_string(), 4));
+    }
+
+    #[test]
+    fn ctrl_w_from_the_middle_of_a_word_stops_at_its_start() {
+        assert_eq!(after_ctrl_w("foo bar", 6), ("foo r".to_string(), 4));
+        assert_eq!(after_ctrl_w("foo bar", 4), ("bar".to_string(), 0));
+    }
+
+    #[test]
+    fn ctrl_w_works_on_text_that_is_not_ascii() {
+        let line = "привет мир";
+        assert_eq!(
+            after_ctrl_w(line, line.len()),
+            ("привет ".to_string(), "привет ".len())
+        );
+    }
+
+    #[test]
+    fn ctrl_w_on_an_empty_line_or_at_the_start_does_nothing() {
+        assert_eq!(after_ctrl_w("", 0), (String::new(), 0));
+        assert_eq!(after_ctrl_w("foo", 0), ("foo".to_string(), 0));
+    }
+
+    #[test]
+    fn backward_word_repeats() {
+        let mut buffer = at_end("one two three");
+        buffer.exec_movement(Movement::BackwardWord(2));
+        assert_eq!(buffer.get_cursor(), 4);
+        buffer.exec_movement(Movement::BackwardWord(5));
+        assert_eq!(buffer.get_cursor(), 0);
     }
 }
