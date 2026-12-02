@@ -79,6 +79,7 @@ pub mod paneselect;
 mod prevcursor;
 #[path = "window/process_stats.rs"]
 mod process_stats;
+mod recents_store;
 #[path = "ui/rename_tab_menu.rs"]
 pub mod rename_tab_menu;
 pub mod render;
