@@ -193,6 +193,15 @@ impl TmuxCommand for SplitPane {
         if result.error {
             let error = format!("split-window in domain={domain_id} failed: {result:#?}");
             log::error!("{error}");
+            // No pane comes of this split: whoever waits for it is told, and
+            // the next split is not given a pane that is not its own.
+            if let Some(domain) = Mux::get().get_domain(domain_id) {
+                if let Some(tmux_domain) = domain.downcast_ref::<TmuxDomain>() {
+                    tmux_domain
+                        .inner
+                        .fail_oldest_split(anyhow::anyhow!("{error}"));
+                }
+            }
             anyhow::bail!("{error}");
         }
         Ok(())

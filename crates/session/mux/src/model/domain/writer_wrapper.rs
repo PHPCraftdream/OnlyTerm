@@ -1,4 +1,11 @@
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// How many bytes may wait for the pty at most. Input comes from a person or
+/// a paste, so this is far more than normal use needs; it is there for the
+/// child that stops reading, so that the queue does not grow without a limit.
+pub(crate) const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
 
 /// Allows sharing the writer between the Pane and the Terminal.
 /// This could potentially be eliminated in the future if we can
@@ -40,12 +47,11 @@ use std::io::Write;
 /// avoid wrapping this already-non-blocking writer in a second, redundant
 /// thread/queue of its own).
 ///
-/// Queue depth is intentionally unbounded, matching `ThreadedWriter`:
-/// bounding it would only trade an already-vanishingly-unlikely
-/// unbounded-memory-growth risk for a very real risk of turning a
-/// slow/stuck child process back into a mechanism that can block a caller
-/// (once a bounded channel is full, `send` either blocks or the caller
-/// has to drop data) -- exactly what this type exists to avoid.
+/// The queue is bounded by bytes (`MAX_QUEUED_BYTES`), and a full queue is
+/// reported to the caller as an error (`WouldBlock`), never waited for: a
+/// stuck child process must not block a caller, and it must not be told that
+/// input it never received was accepted either. A write is accepted when the
+/// queue is empty whatever its size, so that a large paste is possible at all.
 ///
 /// A real write failure (the pty is gone or broken) can now only be
 /// observed asynchronously, on the background thread, well after
@@ -59,6 +65,9 @@ use std::io::Write;
 #[derive(Clone)]
 pub(crate) struct WriterWrapper {
     sender: std::sync::mpsc::Sender<WriterWrapperMessage>,
+    /// Bytes that are queued and not yet written (a flush counts as one).
+    queued: Arc<AtomicUsize>,
+    limit: usize,
 }
 
 enum WriterWrapperMessage {
@@ -67,13 +76,20 @@ enum WriterWrapperMessage {
 }
 
 impl WriterWrapper {
-    pub fn new(mut writer: Box<dyn Write + Send>) -> Self {
+    pub fn new(writer: Box<dyn Write + Send>) -> Self {
+        Self::with_limit(writer, MAX_QUEUED_BYTES)
+    }
+
+    fn with_limit(mut writer: Box<dyn Write + Send>, limit: usize) -> Self {
         let (sender, receiver) = std::sync::mpsc::channel::<WriterWrapperMessage>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let drained = Arc::clone(&queued);
 
         let builder = std::thread::Builder::new().name("pane-writer".into());
         if let Err(err) = builder.spawn(move || {
             let mut failed = false;
             while let Ok(msg) = receiver.recv() {
+                let cost = msg.cost();
                 if failed {
                     // The real writer already failed once; every
                     // subsequent write will fail the same way (broken
@@ -81,6 +97,7 @@ impl WriterWrapper {
                     // senders never block or error out on a closed
                     // channel, but don't attempt more real I/O or spam
                     // the log.
+                    drained.fetch_sub(cost, Ordering::SeqCst);
                     continue;
                 }
                 let result = match msg {
@@ -97,6 +114,7 @@ impl WriterWrapper {
                     );
                     failed = true;
                 }
+                drained.fetch_sub(cost, Ordering::SeqCst);
             }
         }) {
             // Spawning a thread should essentially never fail (it means
@@ -110,22 +128,58 @@ impl WriterWrapper {
             );
         }
 
-        Self { sender }
+        Self {
+            sender,
+            queued,
+            limit,
+        }
+    }
+
+    /// Queues a message that costs `cost`, unless that is more than the queue
+    /// may hold. The check is made before the data is copied.
+    fn enqueue(
+        &self,
+        cost: usize,
+        message: impl FnOnce() -> WriterWrapperMessage,
+    ) -> std::io::Result<()> {
+        let before = self.queued.fetch_add(cost, Ordering::SeqCst);
+        if before != 0 && before.saturating_add(cost) > self.limit {
+            self.queued.fetch_sub(cost, Ordering::SeqCst);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "the pane does not read its input: {before} bytes are waiting, \
+                     the limit is {}",
+                    self.limit
+                ),
+            ));
+        }
+        self.sender.send(message()).map_err(|err| {
+            self.queued.fetch_sub(cost, Ordering::SeqCst);
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, err)
+        })
+    }
+}
+
+impl WriterWrapperMessage {
+    fn cost(&self) -> usize {
+        match self {
+            WriterWrapperMessage::Data(buf) => buf.len(),
+            WriterWrapperMessage::Flush => 1,
+        }
     }
 }
 
 impl std::io::Write for WriterWrapper {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.sender
-            .send(WriterWrapperMessage::Data(buf.to_vec()))
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err))?;
+        self.enqueue(buf.len(), || WriterWrapperMessage::Data(buf.to_vec()))?;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.sender
-            .send(WriterWrapperMessage::Flush)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err))?;
-        Ok(())
+        self.enqueue(1, || WriterWrapperMessage::Flush)
     }
 }
+
+#[cfg(test)]
+mod tests;

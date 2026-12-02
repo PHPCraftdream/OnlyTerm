@@ -6,6 +6,22 @@ impl Mux {
         self.prune_dead_windows();
     }
 
+    /// The panes of a window, taken in one go: the windows lock is let go of
+    /// when this returns. Callers that lock the terminals of the panes use
+    /// this instead of walking the window: a thread that holds a terminal and
+    /// waits for the windows to write would otherwise wait for this reader,
+    /// which waits for that terminal.
+    pub fn panes_in_window(&self, window_id: WindowId) -> Vec<Arc<dyn Pane>> {
+        match self.get_window(window_id) {
+            Some(window) => window
+                .iter()
+                .flat_map(|tab| tab.iter_panes_ignoring_zoom())
+                .map(|positioned| positioned.pane)
+                .collect(),
+            None => vec![],
+        }
+    }
+
     pub fn get_window(&self, window_id: WindowId) -> Option<MappedRwLockReadGuard<'_, Window>> {
         if !self.windows.read().contains_key(&window_id) {
             return None;

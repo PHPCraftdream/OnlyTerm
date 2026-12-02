@@ -1,10 +1,9 @@
 use anyhow::{anyhow, Result};
 use async_executor::Executor;
-use flume::{bounded, unbounded, Receiver, TryRecvError};
+use flume::{unbounded, Receiver};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Poll, Waker};
 
 pub use async_task::{Runnable, Task};
 pub type SpawnFunc = Box<dyn FnOnce() + Send>;
@@ -56,58 +55,37 @@ where
     F: Send + 'static,
     T: Send + 'static,
 {
-    let (tx, rx) = bounded(1);
+    spawn_into_main_thread(run_in_new_thread(f))
+}
 
-    // Holds the waker that may later observe
-    // during the Future::poll call.
-    struct WakerHolder {
-        waker: Mutex<Option<Waker>>,
-    }
-
-    let holder = Arc::new(WakerHolder {
-        waker: Mutex::new(None),
-    });
-
-    let thread_waker = Arc::clone(&holder);
+/// Runs `f` in a new thread. The future ends with its result, or with an error
+/// if it panicked. The result and the waker of whoever awaits it share one
+/// lock, so a thread that ends at any moment, while the future is polled or
+/// not, cannot leave the waiter without a wake-up.
+pub(crate) fn run_in_new_thread<F, T>(f: F) -> crate::Future<T>
+where
+    F: FnOnce() -> Result<T>,
+    F: Send + 'static,
+    T: Send + 'static,
+{
+    let mut promise = crate::Promise::new();
+    let future = promise.get_future().expect("a new promise has its future");
     std::thread::spawn(move || {
-        // Run the thread
-        let res = f();
-        // Pass the result back
-        tx.send(res).unwrap();
-        // If someone polled the thread before we got here,
-        // they will have populated the waker; extract it
-        // and wake up the scheduler so that it will poll
-        // the result again.
-        let mut waker = thread_waker.waker.lock().unwrap();
-        if let Some(waker) = waker.take() {
-            waker.wake();
-        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .unwrap_or_else(|panic| Err(anyhow!("thread panicked: {}", panic_message(&*panic))));
+        promise.result(result);
     });
+    future
+}
 
-    struct PendingResult<T> {
-        rx: Receiver<Result<T>>,
-        holder: Arc<WakerHolder>,
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(message) = panic.downcast_ref::<&str>() {
+        message
+    } else if let Some(message) = panic.downcast_ref::<String>() {
+        message
+    } else {
+        "no message"
     }
-
-    impl<T> std::future::Future for PendingResult<T> {
-        type Output = Result<T>;
-
-        fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context) -> Poll<Self::Output> {
-            match self.rx.try_recv() {
-                Ok(res) => Poll::Ready(res),
-                Err(TryRecvError::Empty) => {
-                    let mut waker = self.holder.waker.lock().unwrap();
-                    waker.replace(cx.waker().clone());
-                    Poll::Pending
-                }
-                Err(TryRecvError::Disconnected) => {
-                    Poll::Ready(Err(anyhow!("thread terminated without providing a result")))
-                }
-            }
-        }
-    }
-
-    spawn_into_main_thread(PendingResult { rx, holder })
 }
 
 fn get_scoped() -> Option<Arc<Executor<'static>>> {

@@ -3,9 +3,17 @@ use anyhow::Context;
 use onlyterm_codec::{DecodedPdu, Pdu};
 use onlyterm_mux::{Mux, MuxNotification};
 use onlyterm_uds::UnixStream;
+use smol::channel::{Sender, TrySendError};
 use smol::prelude::*;
 use smol::Async;
 use std::sync::{Arc, Mutex};
+
+/// How many PDUs may wait to be written to a client, and how many mux
+/// notifications may wait to be handled. A client that reads its replies reads
+/// them far faster than this fills; one that does not is dropped: a reply that
+/// is lost would leave its request waiting for ever, so the connection ends
+/// instead of the queue growing without a limit.
+const MAX_QUEUED: usize = 4096;
 
 pub trait AsRawDesc: std::os::windows::io::AsRawSocket + std::os::windows::io::AsSocket {}
 
@@ -49,18 +57,14 @@ where
 
     // Channel for PDUs to be written to the client.
     // Fed by: SessionHandler responses, scheduled pane pushes, and notifications.
-    let (write_tx, write_rx) = smol::channel::unbounded::<DecodedPdu>();
+    let (write_tx, write_rx) = smol::channel::bounded::<DecodedPdu>(MAX_QUEUED);
 
     // Channel for mux notifications to be processed by the notification task.
-    let (notif_tx, notif_rx) = smol::channel::unbounded::<MuxNotification>();
+    let (notif_tx, notif_rx) = smol::channel::bounded::<MuxNotification>(MAX_QUEUED);
 
     let pdu_sender = PduSender::new({
         let write_tx = write_tx.clone();
-        move |pdu| {
-            write_tx
-                .try_send(pdu)
-                .map_err(|e| anyhow::anyhow!("{:?}", e))
-        }
+        move |pdu| queue_for_client(&write_tx, pdu)
     });
     let split_tracker = SplitTracker::new();
     let handler = Arc::new(Mutex::new(SessionHandler::new(
@@ -71,7 +75,7 @@ where
 
     {
         let mux = Mux::get();
-        mux.subscribe(move |n| notif_tx.try_send(n).is_ok());
+        mux.subscribe(move |n| queue_notification(&notif_tx, n));
     }
 
     // Writer task: drain write channel, encode + flush to stream.
@@ -255,5 +259,46 @@ fn handle_notification(
 
 /// Helper to send a unilateral PDU (serial 0) to the write channel.
 fn send_pdu(write_tx: &smol::channel::Sender<DecodedPdu>, pdu: Pdu) {
-    let _ = write_tx.try_send(DecodedPdu { serial: 0, pdu });
+    // A client that does not read has its connection closed there.
+    let _ = queue_for_client(write_tx, DecodedPdu { serial: 0, pdu });
 }
+
+/// Queues a PDU for the client. When the client has not read what is already
+/// waiting, the queue is closed: the writer task writes what it holds and ends,
+/// and with it the connection.
+fn queue_for_client(write_tx: &Sender<DecodedPdu>, pdu: DecodedPdu) -> anyhow::Result<()> {
+    match write_tx.try_send(pdu) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => {
+            write_tx.close();
+            log::error!(
+                "closing the connection of a client that does not read: \
+                 {MAX_QUEUED} PDUs are waiting for it"
+            );
+            anyhow::bail!("the client does not read its replies")
+        }
+        Err(TrySendError::Closed(_)) => anyhow::bail!("the connection is closed"),
+    }
+}
+
+/// The subscriber of the mux notifications of a connection. It returns whether
+/// it stays subscribed. A notification that cannot be queued is not skipped,
+/// since the client would then show a state that is out of date; the
+/// connection is closed instead.
+fn queue_notification(notif_tx: &Sender<MuxNotification>, notification: MuxNotification) -> bool {
+    match notif_tx.try_send(notification) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            notif_tx.close();
+            log::error!(
+                "closing the connection of a client that does not keep up: \
+                 {MAX_QUEUED} notifications are waiting"
+            );
+            false
+        }
+        Err(TrySendError::Closed(_)) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;
