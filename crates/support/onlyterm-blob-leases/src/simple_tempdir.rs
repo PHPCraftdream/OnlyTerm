@@ -21,15 +21,17 @@ pub struct SimpleTempDir {
 fn release(refs: &Mutex<HashMap<ContentId, usize>>, root: &Path, content_id: ContentId) {
     let mut refs = refs.lock().unwrap();
     match refs.get_mut(&content_id) {
-        Some(count) if *count == 1 => {
+        Some(count) if *count > 1 => {
+            *count -= 1;
+        }
+        Some(_) => {
+            // The last reference: the file goes, and so does the entry, so
+            // that the table holds what is stored and nothing else.
+            refs.remove(&content_id);
             let path = root.join(format!("{content_id}"));
             if let Err(err) = std::fs::remove_file(&path) {
                 eprintln!("Failed to remove {}: {err:#}", path.display());
             }
-            *count = 0;
-        }
-        Some(count) => {
-            *count -= 1;
         }
         None => {
             // Shouldn't really happen...
@@ -230,6 +232,54 @@ mod tests {
             .advise_lease_dropped(second_lease, content_id)
             .unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_table_holds_nothing_for_content_that_is_gone() {
+        let storage = SimpleTempDir::new().unwrap();
+        let ids: Vec<_> = (0..20u8)
+            .map(|n| {
+                let data = [n; 16];
+                let id = ContentId::for_bytes(&data);
+                let lease = LeaseId::new();
+                storage.store(id, &data, lease).unwrap();
+                (id, lease)
+            })
+            .collect();
+        assert_eq!(storage.refs.lock().unwrap().len(), 20);
+
+        for (id, lease) in ids {
+            storage.advise_lease_dropped(lease, id).unwrap();
+        }
+
+        assert!(storage.refs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn content_can_be_stored_again_after_it_went() {
+        let storage = SimpleTempDir::new().unwrap();
+        let data = b"again";
+        let id = ContentId::for_bytes(data);
+        let lease = LeaseId::new();
+
+        storage.store(id, data, lease).unwrap();
+        storage.advise_lease_dropped(lease, id).unwrap();
+        assert!(!storage.path_for_content(id).unwrap().exists());
+
+        storage.store(id, data, LeaseId::new()).unwrap();
+        assert_eq!(
+            storage.get_data(id, LeaseId::new()).unwrap().as_slice(),
+            data
+        );
+        assert_eq!(storage.refs.lock().unwrap().get(&id), Some(&1));
+    }
+
+    #[test]
+    fn a_release_that_nobody_asked_for_does_nothing() {
+        let storage = SimpleTempDir::new().unwrap();
+        let id = ContentId::for_bytes(b"never stored");
+        storage.advise_lease_dropped(LeaseId::new(), id).unwrap();
+        assert!(storage.refs.lock().unwrap().is_empty());
     }
 
     #[test]

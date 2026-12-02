@@ -87,7 +87,7 @@ lazy_static! {
     /// callers can hold a `&'static Palette` without keeping the mutex
     /// locked; there are at most `SCHEMES.len()` of them and they live for
     /// the life of the process anyway, so nothing meaningfully "leaks".
-    static ref SCHEME_CACHE: Mutex<HashMap<String, Option<&'static Palette>>> =
+    static ref SCHEME_CACHE: Mutex<HashMap<String, &'static Palette>> =
         Mutex::new(HashMap::new());
 }
 
@@ -107,25 +107,40 @@ lazy_static! {
 /// so it keeps paying the old build-everything cost rather than complicating
 /// the common case.
 pub fn lookup_default_scheme(name: &str) -> Option<&'static Palette> {
-    if let Some(cached) = SCHEME_CACHE.lock().unwrap().get(name) {
-        return *cached;
-    }
-
-    let resolved = scheme_data::SCHEMES
-        .iter()
-        .find(|(scheme_name, _)| *scheme_name == name)
-        .and_then(|(_, data)| ColorSchemeFile::from_toml_str(data).ok())
-        .map(|scheme| &*Box::leak(Box::new(scheme.colors)))
-        // Not a primary scheme name: it may still be an alias, which can only
-        // be discovered by parsing metadata, so fall back to the full map.
-        .or_else(|| COLOR_SCHEMES.get(name));
-
-    SCHEME_CACHE
-        .lock()
-        .unwrap()
-        .insert(name.to_string(), resolved);
-    resolved
+    cached_lookup(&SCHEME_CACHE, name, || {
+        scheme_data::SCHEMES
+            .iter()
+            .find(|(scheme_name, _)| *scheme_name == name)
+            .and_then(|(_, data)| ColorSchemeFile::from_toml_str(data).ok())
+            .map(|scheme| &*Box::leak(Box::new(scheme.colors)))
+            // Not a primary scheme name: it may still be an alias, which can only
+            // be discovered by parsing metadata, so fall back to the full map.
+            .or_else(|| COLOR_SCHEMES.get(name))
+    })
 }
+
+/// What `cache` has for `name`, or what `resolve` finds, which is then kept.
+///
+/// The lock is held while `resolve` runs, so two callers of one name do not
+/// each build (and leak) a palette: the second finds the first's. A name that
+/// `resolve` does not find is not kept, so names that are no scheme at all
+/// cannot pile up in the cache.
+fn cached_lookup(
+    cache: &Mutex<HashMap<String, &'static Palette>>,
+    name: &str,
+    resolve: impl FnOnce() -> Option<&'static Palette>,
+) -> Option<&'static Palette> {
+    let mut cache = cache.lock().unwrap();
+    if let Some(found) = cache.get(name) {
+        return Some(*found);
+    }
+    let found = resolve()?;
+    cache.insert(name.to_string(), found);
+    Some(found)
+}
+
+#[cfg(test)]
+mod scheme_cache_tests;
 
 pub fn create_user_owned_dirs(p: &Path) -> Result<()> {
     let mut builder = DirBuilder::new();
