@@ -65,6 +65,68 @@ pub(super) unsafe fn dwm_message(
     }
 }
 
+/// The region a maximized window needs so that its invisible top padding stays
+/// hidden. The band covers that padding, and it lies over an app bar when the
+/// work area starts below the monitor edge. `Some(None)`: no region; `None`:
+/// the geometry could not be read, so the current region must stay.
+///
+/// # Safety
+/// hwnd must be a live same-thread top-level HWND.
+unsafe fn top_clip(hwnd: HWND) -> Option<Option<(i32, i32, i32)>> {
+    // SAFETY: scalar queries and initialized out parameters on a live window.
+    unsafe {
+        if height(hwnd) == 0 || IsIconic(hwnd) != FALSE || IsZoomed(hwnd) == FALSE {
+            return Some(None);
+        }
+        let mut outer = RECT::default();
+        if GetWindowRect(hwnd, &mut outer) == FALSE {
+            return None;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == FALSE {
+            return None;
+        }
+        Some(layout::top_clip(
+            outer.right - outer.left,
+            outer.bottom - outer.top,
+            layout::top_overhang(outer.top, info.rcWork.top),
+        ))
+    }
+}
+
+/// Returns whether the window now has exactly the requested region.
+///
+/// # Safety
+/// hwnd must be a live same-thread top-level HWND.
+unsafe fn apply_top_clip(hwnd: HWND, clip: Option<(i32, i32, i32)>) -> bool {
+    // SAFETY: the region is created here; on success the system owns it.
+    unsafe {
+        let region = match clip {
+            Some((top, width, height)) => {
+                let region = winapi::um::wingdi::CreateRectRgn(0, top, width, height);
+                if region.is_null() {
+                    log::warn!("Could not create the caption clip region");
+                    return false;
+                }
+                region
+            }
+            None => null_mut(),
+        };
+        if SetWindowRgn(hwnd, region, TRUE) != 0 {
+            return true;
+        }
+        if !region.is_null() {
+            winapi::um::wingdi::DeleteObject(region as _);
+        }
+        log::warn!(
+            "Could not {} the caption clip region",
+            if clip.is_some() { "apply" } else { "remove" }
+        );
+        false
+    }
+}
+
 /// # Safety
 /// hwnd must be a live same-thread top-level HWND.
 pub(super) unsafe fn log_geometry(hwnd: HWND) {
@@ -99,6 +161,8 @@ pub(super) struct Caption {
     paint: Rc<RefCell<paint::CaptionPaint>>,
     button_reserve: Option<(u32, i32)>,
     geometry: Option<CaptionGeometry>,
+    // Window region last applied (see `top_clip`); None means no region.
+    clip: Option<(i32, i32, i32)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -465,8 +529,68 @@ impl WindowInner {
             );
         }
     }
+
+    /// Keeps the window region in step with the window; the change itself is
+    /// made after the current message, because it sends messages that re-enter
+    /// the window procedure while `self` is borrowed. `caption.clip` is what
+    /// was last applied successfully, so a failed change is tried again on the
+    /// next sync.
+    fn sync_top_clip(&mut self) {
+        let hwnd = self.hwnd.0;
+        // SAFETY: called only while WindowInner owns a live parent HWND.
+        let Some(wanted) = (unsafe { top_clip(hwnd) }) else {
+            return;
+        };
+        if wanted == self.caption.clip {
+            return;
+        }
+        // Bound to this window instance: its HWND can be destroyed and reused
+        // before the task runs.
+        let Some(window) = rc_from_hwnd(hwnd).map(|window| Rc::downgrade(&window)) else {
+            return;
+        };
+        onlyterm_promise::spawn::spawn(async move {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            // SAFETY: reading a window long is valid for any HWND value. The
+            // HWND still belongs to this instance only while its user data
+            // holds this instance's pointer (cleared at WM_NCDESTROY).
+            let owner =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowInner>;
+            if !std::ptr::eq(owner, Rc::as_ptr(&window)) {
+                return;
+            }
+            // SAFETY: the HWND is this live window, on its GUI thread. The state
+            // is read again: it may have changed since the task was queued.
+            let Some(now) = (unsafe { top_clip(hwnd) }) else {
+                return;
+            };
+            // Applying re-enters the window procedure, which needs the window
+            // state: change nothing while it is in use (a later sync retries).
+            // The guard is gone before the call below.
+            let applied = match window.try_borrow_mut() {
+                Ok(window) => window.caption.clip,
+                Err(_) => return,
+            };
+            // Applying sends messages that run this sync again: skip what is
+            // already in place, so they do not apply it over and over.
+            // SAFETY: as above.
+            if applied == now || !unsafe { apply_top_clip(hwnd, now) } {
+                return;
+            }
+            // Not recorded when the state is busy: the next sync applies it again.
+            let recorded = window
+                .try_borrow_mut()
+                .map(|mut window| window.caption.clip = now);
+            drop(recorded);
+        })
+        .detach();
+    }
+
     pub(super) fn sync_caption(&mut self) {
         let hwnd = self.hwnd.0;
+        self.sync_top_clip();
         self.caption.set_appearance(self.appearance);
         // SAFETY: called only while WindowInner owns a live parent HWND.
         let h = unsafe { height(hwnd) };

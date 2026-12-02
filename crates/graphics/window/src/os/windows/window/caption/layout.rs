@@ -69,6 +69,18 @@ pub(super) fn caption_insets(
     (0, native_top, text_top)
 }
 
+/// Rows of a maximized window above the work area: the invisible resize
+/// padding, which lies over an app bar (a top-docked taskbar) when there is one.
+pub(super) fn top_overhang(window_top: i32, work_top: i32) -> i32 {
+    work_top.saturating_sub(window_top).max(0)
+}
+
+/// `(top, width, height)` of the window region that keeps the overhang rows
+/// (the first `top` rows, window coordinates) from showing the band or DWM's frame.
+pub(super) fn top_clip(width: i32, height: i32, top: i32) -> Option<(i32, i32, i32)> {
+    (top > 0 && width > 0 && height > top).then_some((top, width, height))
+}
+
 /// Coordinates are caption-client pixels; the desired center is the whole window.
 pub(super) fn layout(
     window_width: i32,
@@ -143,6 +155,24 @@ mod tests {
             assert_eq!(maximized.0 + maximized.1, native_top);
             assert_eq!(maximized.1 - maximized.2, caption);
         }
+    }
+
+    #[test]
+    fn overhang_is_the_part_of_the_window_above_the_work_area() {
+        // Measured: window top 32, work area top 40 under a 40px top bar.
+        assert_eq!(top_overhang(32, 40), 8);
+        // Work area at the monitor edge: the padding is off screen, still 8.
+        assert_eq!(top_overhang(-8, 0), 8);
+        assert_eq!(top_overhang(40, 40), 0);
+        assert_eq!(top_overhang(50, 40), 0);
+    }
+
+    #[test]
+    fn clip_hides_only_the_overhang_rows() {
+        assert_eq!(top_clip(1640, 1016, 8), Some((8, 1640, 1016)));
+        assert_eq!(top_clip(1640, 1016, 0), None);
+        assert_eq!(top_clip(0, 1016, 8), None);
+        assert_eq!(top_clip(1640, 8, 8), None);
     }
 
     #[test]

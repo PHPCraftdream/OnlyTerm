@@ -29,7 +29,6 @@ smol.workspace = true
 termwiz.workspace = true
 textwrap.workspace = true
 thiserror.workspace = true
-onlyterm-umask.workspace = true
 url.workspace = true
 onlyterm-dynamic.workspace = true
 onlyterm-term = { workspace=true, features=["use_serde"] }

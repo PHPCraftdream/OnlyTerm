@@ -311,6 +311,49 @@ mod tests {
     }
 
     #[test]
+    fn the_padding_clip_leaves_everything_below_the_padding_rows() {
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the hidden window on the creating thread.
+                unsafe {
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+        // SAFETY: private hidden HWND, destroyed by the guard on this thread.
+        unsafe {
+            let class = wide_string("STATIC");
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                200,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let _window = TestWindow(hwnd);
+            let mut rect = RECT::default();
+            assert_eq!(GetWindowRgnBox(hwnd, &mut rect), 0, "no region to start");
+            assert!(super::super::apply_top_clip(hwnd, Some((8, 320, 200))));
+            assert_ne!(GetWindowRgnBox(hwnd, &mut rect), 0);
+            assert_eq!(
+                (rect.left, rect.top, rect.right, rect.bottom),
+                (0, 8, 320, 200)
+            );
+            assert!(super::super::apply_top_clip(hwnd, None));
+            assert_eq!(GetWindowRgnBox(hwnd, &mut rect), 0, "region removed");
+        }
+    }
+
+    #[test]
     fn caption_glyphs_survive_the_opaque_dwm_transfer() {
         // SAFETY: both private DIBs are created, painted, inspected and dropped on this thread.
         unsafe {
