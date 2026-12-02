@@ -23,12 +23,12 @@ use std::time::Duration;
 /// (`ThreadedWriter`), so a plain `Vec<u8>` capture isn't observable
 /// synchronously from the test thread.
 #[derive(Clone)]
-struct SyncWriter {
+pub(super) struct SyncWriter {
     state: Arc<(Mutex<Vec<u8>>, Condvar)>,
 }
 
 impl SyncWriter {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             state: Arc::new((Mutex::new(Vec::new()), Condvar::new())),
         }
@@ -37,7 +37,7 @@ impl SyncWriter {
     /// Blocks (with a generous timeout to avoid hanging the test suite
     /// if something is broken) until at least `len` bytes have been
     /// observed, then returns a copy of everything written so far.
-    fn wait_for_len(&self, len: usize) -> Vec<u8> {
+    pub(super) fn wait_for_len(&self, len: usize) -> Vec<u8> {
         let (lock, cvar) = &*self.state;
         let guard = lock.lock().unwrap();
         let (guard, timed_out) = cvar

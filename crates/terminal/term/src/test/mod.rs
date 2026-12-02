@@ -3,6 +3,7 @@
 
 use super::*;
 mod control_codes;
+mod decrqm;
 use bitflags::bitflags;
 mod image;
 mod mouse;

@@ -545,6 +545,35 @@ impl TerminalState {
                 DecPrivateModeCode::XTermAltSendsEscape,
             )) => {}
 
+            Mode::QueryDecPrivateMode(DecPrivateMode::Code(DecPrivateModeCode::ReverseVideo)) => {
+                self.decqrm_response(mode, true, self.reverse_video_mode);
+            }
+
+            Mode::QueryDecPrivateMode(DecPrivateMode::Code(
+                DecPrivateModeCode::EnableAlternateScreen
+                | DecPrivateModeCode::OptEnableAlternateScreen
+                | DecPrivateModeCode::ClearAndEnableAlternateScreen,
+            )) => {
+                self.decqrm_response(mode, true, self.screen.is_alt_screen_active());
+            }
+
+            Mode::QueryDecPrivateMode(DecPrivateMode::Code(
+                DecPrivateModeCode::SaveCursor | DecPrivateModeCode::SmoothScroll,
+            )) => {
+                // 1048 is an action rather than a state, and scrolling is
+                // always as fast as it can be: neither is ever "set".
+                self.decqrm_response(mode, true, false);
+            }
+
+            Mode::QueryDecPrivateMode(DecPrivateMode::Code(DecPrivateModeCode::AutoRepeat)) => {
+                // Set and reset are both left to the GUI layer.
+                self.decqrm_response_permanent(mode);
+            }
+
+            Mode::QueryMode(TerminalMode::Code(TerminalModeCode::ShowCursor)) => {
+                self.decqrm_response(mode, true, self.cursor_visible);
+            }
+
             Mode::SetDecPrivateMode(DecPrivateMode::Unspecified(_))
             | Mode::ResetDecPrivateMode(DecPrivateMode::Unspecified(_))
             | Mode::SaveDecPrivateMode(DecPrivateMode::Unspecified(_))

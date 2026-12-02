@@ -71,9 +71,9 @@ impl Display for Mode {
             Mode::SetMode(mode) => emit_mode!("h", mode),
             Mode::ResetMode(mode) => emit_mode!("l", mode),
             Mode::QueryMode(TerminalMode::Code(mode)) => {
-                write!(f, "?{}$p", mode.to_u16().ok_or(FmtError)?)
+                write!(f, "{}$p", mode.to_u16().ok_or(FmtError)?)
             }
-            Mode::QueryMode(TerminalMode::Unspecified(mode)) => write!(f, "?{}$p", mode),
+            Mode::QueryMode(TerminalMode::Unspecified(mode)) => write!(f, "{}$p", mode),
             Mode::XtermKeyMode { resource, value } => {
                 write!(
                     f,
