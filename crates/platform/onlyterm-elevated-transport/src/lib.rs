@@ -33,9 +33,12 @@
 //! anything else.
 
 mod bridge;
+mod peer;
 mod rendezvous;
 
-pub use rendezvous::{connect_and_bridge, generate_rendezvous_token, RendezvousListener};
+pub use rendezvous::{
+    connect_and_bridge, connect_and_bridge_to, generate_rendezvous_token, RendezvousListener,
+};
 
 #[cfg(test)]
 mod tests;
