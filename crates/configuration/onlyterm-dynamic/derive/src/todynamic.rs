@@ -26,6 +26,7 @@ pub fn derive(input: DeriveInput) -> Result<TokenStream> {
 fn derive_struct(input: &DeriveInput, fields: &FieldsNamed) -> Result<TokenStream> {
     let ident = &input.ident;
     let info = attr::container_info(&input.attrs)?;
+    let krate = &info.krate;
     let (impl_generics, ty_generics, _where_clause) = input.generics.split_for_impl();
 
     let placements = fields
@@ -33,19 +34,31 @@ fn derive_struct(input: &DeriveInput, fields: &FieldsNamed) -> Result<TokenStrea
         .iter()
         .map(attr::field_info)
         .collect::<Result<Vec<_>>>()?;
+    // A flattened field puts its own fields in place, so it must be able to;
+    // any other field only needs to become a value. (With `into` the fields
+    // are not looked at at all.)
+    let flattened = placements
+        .iter()
+        .filter(|f| info.into.is_none() && f.flatten && !f.skip)
+        .map(|f| {
+            let ty = &f.field.ty;
+            parse_quote!(#ty: #krate::PlaceDynamic)
+        })
+        .collect::<Vec<syn::WherePredicate>>();
     let placements = placements
         .into_iter()
         .map(|f| f.to_dynamic())
         .collect::<Vec<_>>();
 
-    let bound = parse_quote!(onlyterm_dynamic::PlaceDynamic);
-    let bounded_where_clause = bound::where_clause_with_bound(&input.generics, bound);
+    let bound = parse_quote!(#krate::ToDynamic);
+    let mut bounded_where_clause = bound::where_clause_with_bound(&input.generics, bound);
+    bounded_where_clause.predicates.extend(flattened);
 
     let tokens = match info.into {
         Some(into) => {
             quote!(
-            impl #impl_generics onlyterm_dynamic::ToDynamic for #ident #ty_generics #bounded_where_clause {
-                fn to_dynamic(&self) -> onlyterm_dynamic::Value {
+            impl #impl_generics #krate::ToDynamic for #ident #ty_generics #bounded_where_clause {
+                fn to_dynamic(&self) -> #krate::Value {
                     let target: #into = self.into();
                     target.to_dynamic()
                 }
@@ -54,21 +67,21 @@ fn derive_struct(input: &DeriveInput, fields: &FieldsNamed) -> Result<TokenStrea
         }
         None => {
             quote!(
-            impl #impl_generics onlyterm_dynamic::PlaceDynamic for #ident #ty_generics #bounded_where_clause {
-                fn place_dynamic(&self, place: &mut onlyterm_dynamic::Object) {
+            impl #impl_generics #krate::PlaceDynamic for #ident #ty_generics #bounded_where_clause {
+                fn place_dynamic(&self, place: &mut #krate::Object) {
                     #(
                         #placements
                     )*
                 }
             }
 
-            impl #impl_generics onlyterm_dynamic::ToDynamic for #ident #ty_generics #bounded_where_clause {
-                fn to_dynamic(&self) -> onlyterm_dynamic::Value {
-                use onlyterm_dynamic::PlaceDynamic;
+            impl #impl_generics #krate::ToDynamic for #ident #ty_generics #bounded_where_clause {
+                fn to_dynamic(&self) -> #krate::Value {
+                use #krate::PlaceDynamic;
 
-                let mut object = onlyterm_dynamic::Object::default();
+                let mut object = #krate::Object::default();
                 self.place_dynamic(&mut object);
-                onlyterm_dynamic::Value::Object(object)
+                #krate::Value::Object(object)
                 }
             }
             )
@@ -91,12 +104,13 @@ fn derive_enum(input: &DeriveInput, enumeration: &DataEnum) -> Result<TokenStrea
 
     let ident = &input.ident;
     let info = attr::container_info(&input.attrs)?;
+    let krate = &info.krate;
 
     let tokens = match info.into {
         Some(into) => {
             quote! {
-                impl onlyterm_dynamic::ToDynamic for #ident {
-                    fn to_dynamic(&self) -> onlyterm_dynamic::Value {
+                impl #krate::ToDynamic for #ident {
+                    fn to_dynamic(&self) -> #krate::Value {
                         let target : #into = self.into();
                         target.to_dynamic()
                     }
@@ -114,31 +128,42 @@ fn derive_enum(input: &DeriveInput, enumeration: &DataEnum) -> Result<TokenStrea
                         Self::#ident => Value::String(#literal.to_string()),
                     )),
                     Fields::Named(fields) => {
-                        let var_fields = fields
+                        // The same attributes as on the fields of a struct:
+                        // `rename`, `skip`, `flatten`, `into`.
+                        let infos = fields
                             .named
                             .iter()
-                            .map(|f| f.ident.as_ref().unwrap())
+                            .map(attr::field_info)
+                            .collect::<Result<Vec<_>>>()?;
+                        let var_fields = infos
+                            .iter()
+                            .filter(|f| !f.skip)
+                            .map(|f| f.field.ident.as_ref().unwrap())
                             .collect::<Vec<_>>();
-                        let placements = fields
-                            .named
+                        let rest = if infos.iter().any(|f| f.skip) {
+                            quote!(..)
+                        } else {
+                            quote!()
+                        };
+                        let placements = infos
                             .iter()
                             .map(|f| {
-                                let ident = f.ident.as_ref().unwrap();
-                                let name = ident.to_string();
-                                quote!(
-                                    place.insert(#name.to_dynamic(), #ident.to_dynamic());
-                                )
+                                let field = f.field.ident.as_ref().unwrap();
+                                f.to_dynamic_from(quote!((*#field)))
                             })
                             .collect::<Vec<_>>();
 
                         Ok(quote!(
-                            Self::#ident { #( #var_fields, )* } => {
-                                let mut place = onlyterm_dynamic::Object::default();
+                            Self::#ident { #( #var_fields, )* #rest } => {
+                                let mut fields = #krate::Object::default();
+                                {
+                                    use #krate::PlaceDynamic;
+                                    let place = &mut fields;
+                                    #( #placements )*
+                                }
 
-                                #( #placements )*
-
-                                let mut obj = onlyterm_dynamic::Object::default();
-                                obj.insert(#literal.to_dynamic(), Value::Object(place));
+                                let mut obj = #krate::Object::default();
+                                obj.insert(#literal.to_dynamic(), Value::Object(fields));
                                 Value::Object(obj)
                             }
                         ))
@@ -156,7 +181,7 @@ fn derive_enum(input: &DeriveInput, enumeration: &DataEnum) -> Result<TokenStrea
                         if hint == 1 {
                             Ok(quote!(
                                 Self::#ident(f) => {
-                                    let mut obj = onlyterm_dynamic::Object::default();
+                                    let mut obj = #krate::Object::default();
                                     obj.insert(#literal.to_dynamic(), f.to_dynamic());
                                     Value::Object(obj)
                                 }
@@ -179,7 +204,7 @@ fn derive_enum(input: &DeriveInput, enumeration: &DataEnum) -> Result<TokenStrea
 
                                     #( #placements )*
 
-                                    let mut obj = onlyterm_dynamic::Object::default();
+                                    let mut obj = #krate::Object::default();
                                     obj.insert(#literal.to_dynamic(), Value::Array(place.into()));
                                     Value::Object(obj)
                                 }
@@ -191,9 +216,9 @@ fn derive_enum(input: &DeriveInput, enumeration: &DataEnum) -> Result<TokenStrea
             .collect::<Result<Vec<_>>>()?;
 
             quote! {
-                impl onlyterm_dynamic::ToDynamic for #ident {
-                    fn to_dynamic(&self) -> onlyterm_dynamic::Value {
-                        use onlyterm_dynamic::Value;
+                impl #krate::ToDynamic for #ident {
+                    fn to_dynamic(&self) -> #krate::Value {
+                        use #krate::Value;
                         match self {
                             #(
                                 #variants

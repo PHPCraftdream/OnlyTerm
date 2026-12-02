@@ -1,5 +1,7 @@
 use maplit::btreemap;
-use onlyterm_dynamic::{FromDynamic, Object, ToDynamic, Value};
+use onlyterm_dynamic::{
+    FromDynamic, FromDynamicOptions, Object, ToDynamic, UnknownFieldAction, Value,
+};
 use ordered_float::OrderedFloat;
 
 #[derive(FromDynamic, Debug, PartialEq)]
@@ -287,4 +289,188 @@ fn enum_into() {
         EnumInto::Age(42),
         EnumInto::from_dynamic(&Value::String("age:42".to_string()), Default::default()).unwrap()
     );
+}
+
+fn deny() -> FromDynamicOptions {
+    FromDynamicOptions {
+        unknown_fields: UnknownFieldAction::Deny,
+        ..Default::default()
+    }
+}
+
+fn variant(name: &str, fields: Vec<(&str, Value)>) -> Value {
+    let mut inner = Object::default();
+    for (key, value) in fields {
+        inner.insert(key.to_dynamic(), value);
+    }
+    let mut outer = Object::default();
+    outer.insert(name.to_dynamic(), Value::Object(inner));
+    Value::Object(outer)
+}
+
+#[test]
+fn a_named_variant_refuses_an_unknown_field_when_asked_to() {
+    let typo = variant(
+        "A",
+        vec![
+            ("foo", Value::Bool(true)),
+            ("bar", Value::Bool(false)),
+            ("baz", Value::Bool(false)),
+        ],
+    );
+    let err = Named::from_dynamic(&typo, deny()).unwrap_err();
+    assert!(format!("{err:#}").contains("baz"), "{err:#}");
+
+    // Without the request, it is a warning and the value is read.
+    assert_eq!(
+        Named::from_dynamic(&typo, Default::default()).unwrap(),
+        Named::A {
+            foo: true,
+            bar: false
+        }
+    );
+}
+
+#[test]
+fn a_named_variant_with_its_own_fields_passes_deny() {
+    let fine = variant("B", vec![("bar", Value::Bool(true))]);
+    assert_eq!(
+        Named::from_dynamic(&fine, deny()).unwrap(),
+        Named::B { bar: true }
+    );
+    // `foo` belongs to A, not to B.
+    let wrong = variant("B", vec![("foo", Value::Bool(true))]);
+    assert!(Named::from_dynamic(&wrong, deny()).is_err());
+}
+
+#[derive(FromDynamic, ToDynamic, Debug, PartialEq)]
+enum Attributed {
+    V {
+        #[dynamic(rename = "alpha")]
+        a: u8,
+        #[dynamic(skip)]
+        cache: u8,
+        b: u8,
+    },
+}
+
+#[test]
+fn a_named_variant_reads_what_it_writes_with_rename_and_skip() {
+    let value = Attributed::V {
+        a: 1,
+        cache: 99,
+        b: 2,
+    }
+    .to_dynamic();
+
+    // `alpha` for `a`, and no `cache` at all.
+    assert_eq!(
+        value,
+        variant("V", vec![("alpha", Value::U64(1)), ("b", Value::U64(2))])
+    );
+    // What was skipped comes back as its default.
+    assert_eq!(
+        Attributed::from_dynamic(&value, deny()).unwrap(),
+        Attributed::V {
+            a: 1,
+            cache: 0,
+            b: 2
+        }
+    );
+}
+
+#[test]
+fn a_named_variant_refuses_the_name_of_a_renamed_field() {
+    let by_old_name = variant("V", vec![("a", Value::U64(1)), ("b", Value::U64(2))]);
+    assert!(Attributed::from_dynamic(&by_old_name, deny()).is_err());
+}
+
+#[derive(FromDynamic, ToDynamic, Debug, PartialEq, Default)]
+struct Inner {
+    x: u8,
+}
+
+#[derive(FromDynamic, ToDynamic, Debug, PartialEq)]
+enum Flattened {
+    V {
+        #[dynamic(flatten)]
+        inner: Inner,
+        y: u8,
+    },
+}
+
+#[test]
+fn a_named_variant_with_a_flattened_field_does_not_deny_what_the_inner_takes() {
+    let value = variant("V", vec![("x", Value::U64(7)), ("y", Value::U64(8))]);
+    assert_eq!(
+        Flattened::from_dynamic(&value, deny()).unwrap(),
+        Flattened::V {
+            inner: Inner { x: 7 },
+            y: 8
+        }
+    );
+    assert_eq!(
+        Flattened::V {
+            inner: Inner { x: 7 },
+            y: 8
+        }
+        .to_dynamic(),
+        value
+    );
+}
+
+#[derive(ToDynamic, FromDynamic, Debug, PartialEq)]
+struct Wrapper<T> {
+    value: T,
+}
+
+#[test]
+fn a_generic_field_only_needs_to_be_a_value() {
+    // `u32` is a value, not something that puts fields in place.
+    let wrapped = Wrapper { value: 5u32 };
+    let value = wrapped.to_dynamic();
+    assert_eq!(
+        value,
+        Value::Object(btreemap!("value".to_dynamic() => Value::U64(5)).into())
+    );
+    assert_eq!(
+        Wrapper::<u32>::from_dynamic(&value, deny()).unwrap(),
+        wrapped
+    );
+}
+
+/// A consumer that has renamed the dependency says where it is.
+mod facade {
+    pub use onlyterm_dynamic::*;
+}
+
+#[derive(ToDynamic, FromDynamic, Debug, PartialEq)]
+#[dynamic(crate = "facade")]
+struct ThroughTheFacade {
+    n: u8,
+}
+
+#[derive(ToDynamic, FromDynamic, Debug, PartialEq)]
+#[dynamic(crate = "facade")]
+enum EnumThroughTheFacade {
+    Unit,
+    Named { n: u8 },
+}
+
+#[test]
+fn the_derives_use_the_path_that_the_consumer_gives() {
+    let s = ThroughTheFacade { n: 3 };
+    assert_eq!(
+        ThroughTheFacade::from_dynamic(&s.to_dynamic(), deny()).unwrap(),
+        s
+    );
+    for e in [
+        EnumThroughTheFacade::Unit,
+        EnumThroughTheFacade::Named { n: 4 },
+    ] {
+        assert_eq!(
+            EnumThroughTheFacade::from_dynamic(&e.to_dynamic(), deny()).unwrap(),
+            e
+        );
+    }
 }

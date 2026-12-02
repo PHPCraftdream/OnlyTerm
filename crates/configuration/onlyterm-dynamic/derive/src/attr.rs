@@ -6,12 +6,16 @@ pub struct ContainerInfo {
     pub into: Option<Path>,
     pub try_from: Option<Path>,
     pub debug: bool,
+    /// Where this crate is for the consumer: `onlyterm_dynamic`, unless the
+    /// consumer has renamed the dependency and says so with `crate = "..."`.
+    pub krate: Path,
 }
 
 pub fn container_info(attrs: &[Attribute]) -> Result<ContainerInfo> {
     let mut into = None;
     let mut try_from = None;
     let mut debug = false;
+    let mut krate: Path = syn::parse_quote!(onlyterm_dynamic);
 
     for attr in attrs {
         if !attr.path.is_ident("dynamic") {
@@ -44,6 +48,12 @@ pub fn container_info(attrs: &[Attribute]) -> Result<ContainerInfo> {
                             continue;
                         }
                     }
+                    if value.path.is_ident("crate") {
+                        if let Lit::Str(s) = &value.lit {
+                            krate = s.parse()?;
+                            continue;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -55,6 +65,7 @@ pub fn container_info(attrs: &[Attribute]) -> Result<ContainerInfo> {
         into,
         try_from,
         debug,
+        krate,
     })
 }
 
@@ -78,22 +89,29 @@ pub struct FieldInfo<'a> {
 
 impl<'a> FieldInfo<'a> {
     pub fn to_dynamic(&self) -> TokenStream {
-        let name = &self.name;
         let ident = &self.field.ident;
+        self.to_dynamic_from(quote!(self.#ident))
+    }
+
+    /// Like `to_dynamic`, for a field that is reached by `field`: a place
+    /// expression of the type of the field. A struct reaches it as
+    /// `self.name`, a variant of an enum as `(*name)` of its binding.
+    pub fn to_dynamic_from(&self, field: TokenStream) -> TokenStream {
+        let name = &self.name;
         if self.skip {
             quote!()
         } else if self.flatten {
             quote!(
-                self.#ident.place_dynamic(place);
+                #field.place_dynamic(place);
             )
         } else if let Some(into) = &self.into {
             quote!(
-                let target : #into = (&self.#ident).into();
+                let target : #into = (&#field).into();
                 place.insert(#name.to_dynamic(), target.to_dynamic());
             )
         } else {
             quote!(
-                place.insert(#name.to_dynamic(), self.#ident.to_dynamic());
+                place.insert(#name.to_dynamic(), #field.to_dynamic());
             )
         }
     }
@@ -103,14 +121,14 @@ impl<'a> FieldInfo<'a> {
     /// `from_dynamic`) to avoid colliding with the naming convention clippy
     /// expects for `from_*` constructors; this is a codegen helper, not a
     /// constructor.
-    pub fn gen_from_dynamic(&self, struct_name: &str) -> TokenStream {
+    pub fn gen_from_dynamic(&self, struct_name: &str, krate: &Path) -> TokenStream {
         let name = &self.name;
         let ident = &self.field.ident;
         let ty = &self.field.ty;
 
         let check_deprecated = if let Some(reason) = &self.deprecated {
             quote!(
-                onlyterm_dynamic::Error::raise_deprecated_fields(options, #struct_name, #name, #reason)?;
+                #krate::Error::raise_deprecated_fields(options, #struct_name, #name, #reason)?;
             )
         } else {
             quote!()
@@ -118,7 +136,7 @@ impl<'a> FieldInfo<'a> {
         let validate_value = if let Some(validator) = &self.validate {
             quote!(
                 #validator(&value).map_err(|msg| {
-                    onlyterm_dynamic::Error::ErrorInField{
+                    #krate::Error::ErrorInField{
                         type_name: #struct_name,
                         field_name: #name,
                         error: msg,
@@ -155,7 +173,7 @@ impl<'a> FieldInfo<'a> {
                                         obj,
                                     ))?;
                                 let value = <#ty>::try_from(target)
-                                    .map_err(|source| onlyterm_dynamic::Error::ErrorInField{
+                                    .map_err(|source| #krate::Error::ErrorInField{
                                         type_name:#struct_name,
                                         field_name:#name,
                                         error: format!("{:#}", source)
@@ -182,7 +200,7 @@ impl<'a> FieldInfo<'a> {
                                         obj,
                                     ))?;
                                 let value = <#ty>::try_from(target)
-                                    .map_err(|source| onlyterm_dynamic::Error::ErrorInField{
+                                    .map_err(|source| #krate::Error::ErrorInField{
                                         type_name:#struct_name,
                                         field_name:#name,
                                         error: format!("{:#}", source),
@@ -210,7 +228,7 @@ impl<'a> FieldInfo<'a> {
                                         obj,
                                     ))?;
                             let value = <#ty>::try_from(target)
-                                    .map_err(|source| onlyterm_dynamic::Error::ErrorInField{
+                                    .map_err(|source| #krate::Error::ErrorInField{
                                         type_name:#struct_name,
                                         field_name:#name,
                                         error: format!("{:#}", source),
