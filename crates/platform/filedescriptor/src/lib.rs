@@ -208,17 +208,6 @@ pub struct OwnedHandle {
 }
 
 impl OwnedHandle {
-    /// Create a new handle from some object that is convertible into
-    /// the system `RawFileDescriptor` type.  This consumes the parameter
-    /// and replaces it with an `OwnedHandle` instance.
-    pub fn new<F: IntoRawFileDescriptor>(f: F) -> Self {
-        let handle = f.into_raw_file_descriptor();
-        Self {
-            handle,
-            handle_type: Self::probe_handle_type(handle),
-        }
-    }
-
     /// Attempt to duplicate the underlying handle and return an
     /// `OwnedHandle` wrapped around the duplicate.  Since the duplication
     /// requires kernel resources that may not be available, this is a
@@ -269,14 +258,6 @@ pub struct FileDescriptor {
 }
 
 impl FileDescriptor {
-    /// Create a new descriptor from some object that is convertible into
-    /// the system `RawFileDescriptor` type.  This consumes the parameter
-    /// and replaces it with a `FileDescriptor` instance.
-    pub fn new<F: IntoRawFileDescriptor>(f: F) -> Self {
-        let handle = OwnedHandle::new(f);
-        Self { handle }
-    }
-
     /// Attempt to duplicate the underlying handle from an object that is
     /// representable as the system `RawFileDescriptor` type and return a
     /// `FileDescriptor` wrapped around the duplicate.  Since the duplication
@@ -379,3 +360,6 @@ pub fn poll(pfd: &mut [pollfd], duration: Option<Duration>) -> Result<usize> {
 pub fn socketpair() -> Result<(FileDescriptor, FileDescriptor)> {
     socketpair_impl()
 }
+
+#[cfg(all(test, windows))]
+mod tests;
