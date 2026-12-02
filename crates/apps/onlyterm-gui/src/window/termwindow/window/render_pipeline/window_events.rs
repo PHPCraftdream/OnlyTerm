@@ -6,7 +6,7 @@ impl TermWindow {
         event: WindowEvent,
         window: &Window,
     ) -> anyhow::Result<bool> {
-        log::debug!("{event:?}");
+        log::debug!("{}", describe_event(&event));
         match event {
             WindowEvent::Destroyed => {
                 // Ensure that we cancel any overlays we had running, so
@@ -201,5 +201,71 @@ impl TermWindow {
             }
             WindowEvent::DraggedFile(_) => Ok(true),
         }
+    }
+}
+
+/// What the debug log says about an event: its kind and the fields that
+/// describe the window, never what was typed, composed, dropped or dictated
+/// (keys, text, file names). The log is what gets sent along with a bug report.
+/// The match is exhaustive on purpose: a new event kind must be classified.
+fn describe_event(event: &WindowEvent) -> String {
+    match event {
+        WindowEvent::CloseRequested
+        | WindowEvent::Destroyed
+        | WindowEvent::Resized { .. }
+        | WindowEvent::SetInnerSizeCompleted
+        | WindowEvent::NeedRepaint
+        | WindowEvent::FocusChanged(_)
+        | WindowEvent::MouseEvent(_)
+        | WindowEvent::MouseLeave
+        | WindowEvent::AppearanceChanged(_)
+        | WindowEvent::AdviseModifiersLedStatus(..) => format!("{event:?}"),
+        WindowEvent::AdviseDeadKeyStatus(_) => "AdviseDeadKeyStatus".to_string(),
+        WindowEvent::RawKeyEvent(_) => "RawKeyEvent".to_string(),
+        WindowEvent::KeyEvent(_) => "KeyEvent".to_string(),
+        WindowEvent::Notification(_) => "Notification".to_string(),
+        WindowEvent::DraggedFile(files) => format!("DraggedFile({} files)", files.len()),
+        WindowEvent::DroppedFile(files) => format!("DroppedFile({} files)", files.len()),
+        WindowEvent::DroppedUrl(urls) => format!("DroppedUrl({} urls)", urls.len()),
+        WindowEvent::DroppedString(text) => format!("DroppedString({} bytes)", text.len()),
+    }
+}
+
+#[cfg(test)]
+mod describe_event_tests {
+    use super::*;
+    use ::window::DeadKeyStatus;
+
+    #[test]
+    fn text_that_was_dropped_or_composed_is_not_logged() {
+        let secret = "hunter2-Ж";
+        let events = [
+            WindowEvent::DroppedString(secret.to_string()),
+            WindowEvent::DroppedFile(vec![std::path::PathBuf::from(secret)]),
+            WindowEvent::DraggedFile(vec![std::path::PathBuf::from(secret)]),
+            WindowEvent::DroppedUrl(vec![
+                url::Url::parse("https://example.com/hunter2-Ж").unwrap()
+            ]),
+            WindowEvent::AdviseDeadKeyStatus(DeadKeyStatus::Composing(secret.to_string())),
+        ];
+        for event in events {
+            let text = describe_event(&event);
+            assert!(!text.contains("hunter2") && !text.contains('Ж'), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_size_of_dropped_text_is_logged_instead() {
+        let event = WindowEvent::DroppedString("abc".to_string());
+        assert_eq!(describe_event(&event), "DroppedString(3 bytes)");
+    }
+
+    #[test]
+    fn events_about_the_window_keep_their_details() {
+        assert_eq!(
+            describe_event(&WindowEvent::FocusChanged(true)),
+            "FocusChanged(true)"
+        );
+        assert_eq!(describe_event(&WindowEvent::NeedRepaint), "NeedRepaint");
     }
 }

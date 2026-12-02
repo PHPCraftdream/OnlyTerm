@@ -178,16 +178,20 @@ impl ClientPane {
             }) => match self.clipboard.lock().as_ref() {
                 Some(clip) => {
                     log::debug!(
-                        "Pdu::SetClipboard pane={} remote={} {:?} {:?}",
+                        "Pdu::SetClipboard pane={} remote={} {:?} ({} bytes)",
                         self.local_pane_id,
                         self.remote_pane_id,
                         selection,
-                        clipboard
+                        clipboard.as_ref().map_or(0, |text| text.len())
                     );
                     clip.set_contents(selection, clipboard)?;
                 }
                 None => {
-                    log::error!("ClientPane: Ignoring SetClipboard request {:?}", clipboard);
+                    // The contents are the user's: log only how much there was.
+                    log::error!(
+                        "ClientPane: Ignoring SetClipboard request ({} bytes)",
+                        clipboard.as_ref().map_or(0, |text| text.len())
+                    );
                 }
             },
             Pdu::SetPalette(SetPalette { palette, .. }) => {
