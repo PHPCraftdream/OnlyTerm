@@ -6,6 +6,9 @@ use thiserror::*;
 
 pub mod spawn;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Error)]
 #[error("Promise was dropped before completion")]
 pub struct BrokenPromise {}
@@ -18,6 +21,9 @@ struct Core<T> {
 
 pub struct Promise<T> {
     core: Arc<Mutex<Core<T>>>,
+    /// Whether a result was set; a promise dropped without one fails its future.
+    completed: bool,
+    future_taken: bool,
 }
 
 #[derive(Debug)]
@@ -38,10 +44,17 @@ impl<T> Promise<T> {
                 result: None,
                 waker: None,
             })),
+            completed: false,
+            future_taken: false,
         }
     }
 
+    /// The future of this promise. There is one result, so there is one
+    /// future: the first call returns it and later calls return `None`.
     pub fn get_future(&mut self) -> Option<Future<T>> {
+        if std::mem::replace(&mut self.future_taken, true) {
+            return None;
+        }
         Some(Future {
             core: Arc::clone(&self.core),
         })
@@ -56,12 +69,35 @@ impl<T> Promise<T> {
     }
 
     pub fn result(&mut self, result: Result<T, Error>) -> bool {
-        let mut core = self.core.lock().unwrap();
-        core.result.replace(result);
-        if let Some(waker) = core.waker.take() {
+        self.completed = true;
+        let waker = {
+            let mut core = self.core.lock().unwrap();
+            core.result.replace(result);
+            core.waker.take()
+        };
+        if let Some(waker) = waker {
             waker.wake();
         }
         true
+    }
+}
+
+impl<T> Drop for Promise<T> {
+    /// A promise that is dropped without a result fails its future with
+    /// `BrokenPromise`, instead of leaving whoever awaits it waiting for ever.
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let waker = {
+            let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.result
+                .get_or_insert_with(|| Err(BrokenPromise {}.into()));
+            core.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 
