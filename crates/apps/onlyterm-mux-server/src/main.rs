@@ -520,8 +520,11 @@ fn run_single_pane_mode(opts: Opt) -> anyhow::Result<()> {
         // otherwise escape the hosted-tab boundary. See the `onlyterm-elevated-transport`
         // module doc for full design context.
         log::info!("connecting to WebSocket rendezvous at 127.0.0.1:{}", port);
-        let stream = onlyterm_elevated_transport::connect_and_bridge(port, &token)
-            .context("failed to connect via WebSocket rendezvous")?;
+        // The GUI that started this process is the only process that may serve the
+        // port: the token must not be shown to whoever else listens on it.
+        let stream =
+            onlyterm_elevated_transport::connect_and_bridge_to(port, &token, opts.supervise_pid)
+                .context("failed to connect via WebSocket rendezvous")?;
         log::info!("WebSocket rendezvous connected successfully");
         (stream, PduPolicy::ElevatedSinglePaneAllowList)
     } else {

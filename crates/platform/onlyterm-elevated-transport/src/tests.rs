@@ -2,8 +2,8 @@
 mod test_cases {
     use crate::bridge::pump_bridge;
     use crate::rendezvous::{
-        connect_and_bridge, generate_rendezvous_token, RendezvousListener, TokenCallback,
-        BASE58_ALPHABET, TOKEN_HEADER,
+        connect_and_bridge, connect_and_bridge_to, generate_rendezvous_token, RendezvousListener,
+        TokenCallback, BASE58_ALPHABET, TOKEN_HEADER,
     };
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -446,5 +446,78 @@ mod test_cases {
         // happen even if the WebSocket send buffer is full.
         let deadline = Instant::now() + Duration::from_secs(5);
         wait_for_pump_exit(server_handle, deadline);
+    }
+
+    /// Another process can be told the token (it is on the command line of the
+    /// elevated child, readable by processes of the same user) and still must
+    /// not get the elevated shell: the listener only takes the process it was
+    /// told to expect. Here every connection comes from this process, so
+    /// expecting any other process refuses all of them.
+    #[test]
+    fn test_listener_refuses_a_connection_from_the_wrong_process() {
+        let mut listener = RendezvousListener::bind().expect("bind should succeed");
+        listener.expect_peer_process(std::process::id().wrapping_add(4));
+        let port = listener.port();
+        let token = listener.token().to_string();
+
+        let client = std::thread::spawn(move || connect_and_bridge(port, &token));
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let accepted = listener.accept(deadline, || false);
+        assert!(
+            accepted.is_err(),
+            "a connection from another process was accepted"
+        );
+        // The client got no bridge either: its connection was dropped.
+        assert!(client.join().expect("client thread").is_err());
+    }
+
+    #[test]
+    fn test_listener_accepts_the_process_it_expects() {
+        let mut listener = RendezvousListener::bind().expect("bind should succeed");
+        listener.expect_peer_process(std::process::id());
+        let port = listener.port();
+        let token = listener.token().to_string();
+
+        let client = std::thread::spawn(move || connect_and_bridge(port, &token));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let accepted = listener.accept(deadline, || false);
+        assert!(accepted.is_ok(), "{:?}", accepted.err());
+        assert!(client.join().expect("client thread").is_ok());
+    }
+
+    /// The other direction: a child that was told which process is the GUI does
+    /// not connect to a listener that belongs to someone else, and does not send
+    /// it the token.
+    #[test]
+    fn test_client_refuses_a_server_that_is_not_the_expected_process() {
+        let listener = RendezvousListener::bind().expect("bind should succeed");
+        let port = listener.port();
+        let token = listener.token().to_string();
+        let wrong = std::process::id().wrapping_add(4);
+
+        let err = match connect_and_bridge_to(port, &token, Some(wrong)) {
+            Err(err) => err,
+            Ok(_) => panic!("the connection must be refused"),
+        };
+        assert!(
+            format!("{err:#}").contains("not served by the GUI"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn test_client_goes_on_when_the_server_is_the_expected_process() {
+        let listener = RendezvousListener::bind().expect("bind should succeed");
+        let port = listener.port();
+        let token = listener.token().to_string();
+        let me = std::process::id();
+
+        let client = std::thread::spawn(move || connect_and_bridge_to(port, &token, Some(me)));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(listener.accept(deadline, || false).is_ok());
+        assert!(client.join().expect("client thread").is_ok());
     }
 }

@@ -38,8 +38,15 @@ impl TermWindow {
         if let Some(link) = self.current_highlight.as_ref().cloned() {
             let link = link.uri().to_string();
             onlyterm_promise::spawn::spawn(async move {
-                log::info!("clicking {}", link);
-                onlyterm_open_url::open_url(&link);
+                // The address was printed by a program (or by the far end of an
+                // ssh connection), not chosen by the user: see
+                // `check_terminal_link` for what is opened.
+                match onlyterm_open_url::open_link_from_terminal(&link) {
+                    Ok(()) => log::info!("opened a link from the terminal"),
+                    Err(refused) => {
+                        log::warn!("not opening a link from the terminal: {refused}");
+                    }
+                }
             })
             .detach();
         }
