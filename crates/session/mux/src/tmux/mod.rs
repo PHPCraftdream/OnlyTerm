@@ -7,6 +7,7 @@ use crate::tmux::commands::{
 };
 use crate::window::WindowId;
 use crate::{Mux, MuxWindowBuilder};
+use anyhow::Context as _;
 use async_trait::async_trait;
 use filedescriptor::FileDescriptor;
 use onlyterm_term::TerminalSize;
@@ -19,6 +20,9 @@ use termwiz::tmux_cc::*;
 
 pub mod commands;
 pub(crate) mod pty;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(PartialEq, Eq, Debug, Copy, Clone)]
 pub enum AttachState {
@@ -120,17 +124,7 @@ impl TmuxDomainState {
                     log::warn!("tmux configuration error: {error}");
                 }
                 Event::Exit { reason: _ } => {
-                    *self.state.lock() = State::Exit;
-                    let mut pane_map = self.remote_panes.lock();
-                    for v in pane_map.values_mut() {
-                        let remote_pane = v.lock();
-                        let (lock, condvar) = &*remote_pane.active_lock;
-                        let mut released = lock.lock();
-                        *released = true;
-                        condvar.notify_all();
-                    }
-                    let mut cmd_queue = self.cmd_queue.as_ref().lock();
-                    cmd_queue.clear();
+                    self.release_on_exit();
 
                     // Force to quit the tmux mode
                     let pane_id = self.pane_id;
@@ -176,8 +170,10 @@ impl TmuxDomainState {
                 }
                 Event::SessionChanged { session, name: _ } => {
                     *self.tmux_session.lock() = Some(*session);
-                    let mut cmd_queue = self.cmd_queue.as_ref().lock();
-                    cmd_queue.push_back(Box::new(ListCommands));
+                    self.cmd_queue
+                        .as_ref()
+                        .lock()
+                        .push_back(Box::new(ListCommands));
 
                     self.subscribe_notification();
                     log::info!("tmux session changed:{}", session);
@@ -185,7 +181,10 @@ impl TmuxDomainState {
                 Event::WindowAdd { window } => {
                     // Only handle the new tab, the first empty window handled by sync_window_state
                     if !self.gui_window.lock().is_none() {
-                        if let Some(session) = *self.tmux_session.lock() {
+                        // Read the session first: its lock is not held while
+                        // the queue is taken.
+                        let session = *self.tmux_session.lock();
+                        if let Some(session) = session {
                             let mut cmd_queue = self.cmd_queue.as_ref().lock();
                             cmd_queue.push_back(Box::new(ListAllWindows {
                                 session_id: session,
@@ -207,10 +206,7 @@ impl TmuxDomainState {
 
                     // Split pane
                     if !self.check_pane_attached(*window, *pane) {
-                        let mut pending_splits = self.pending_splits.lock();
-                        if let Some(mut promise) = pending_splits.pop_front() {
-                            promise.ok(*pane);
-                        }
+                        self.complete_oldest_split(*pane);
                     }
                     log::info!("tmux window pane changed: {}:{}", window, pane);
                 }
@@ -243,21 +239,105 @@ impl TmuxDomainState {
         if *self.state.lock() != State::Idle {
             return;
         }
-        let mut cmd_queue = self.cmd_queue.as_ref().lock();
-        while let Some(first) = cmd_queue.front() {
-            let cmd = first.get_command(self.domain_id);
+        let domain_id = self.domain_id;
+        let Some(cmd) = self.prepare_next_command(|first| first.get_command(domain_id)) else {
+            return;
+        };
+        log::debug!("sending cmd {:?}", cmd);
+        let mux = Mux::get();
+        if let Some(pane) = mux.get_pane(self.pane_id) {
+            let mut writer = pane.writer();
+            let _ = write!(writer, "{}", cmd);
+        }
+        *self.state.lock() = State::WaitingForResponse;
+    }
+
+    /// Finds the first queued command that has something to send and returns
+    /// what `prepare` made of it; commands with nothing to send are dropped.
+    /// The command stays first in the queue, for the response to take it.
+    ///
+    /// `prepare` runs without the queue locked: it takes the locks of the pane
+    /// map, the tabs and the supported commands, which other threads hold while
+    /// they wait for the queue.
+    fn prepare_next_command(
+        &self,
+        mut prepare: impl FnMut(&dyn TmuxCommand) -> String,
+    ) -> Option<String> {
+        loop {
+            let first = self.cmd_queue.as_ref().lock().pop_front()?;
+            let cmd = prepare(&*first);
             if cmd.is_empty() {
-                cmd_queue.pop_front();
                 continue;
             }
-            log::debug!("sending cmd {:?}", cmd);
-            let mux = Mux::get();
-            if let Some(pane) = mux.get_pane(self.pane_id) {
-                let mut writer = pane.writer();
-                let _ = write!(writer, "{}", cmd);
+            let mut cmd_queue = self.cmd_queue.as_ref().lock();
+            if *self.state.lock() == State::Exit {
+                // The session ended while the command was prepared: nothing
+                // is sent, and the queue stays as the exit left it.
+                return None;
             }
-            *self.state.lock() = State::WaitingForResponse;
-            break;
+            cmd_queue.push_front(first);
+            return Some(cmd);
+        }
+    }
+
+    /// The session is over: nothing will answer what is queued or waited for.
+    /// No lock is held while another one is taken.
+    fn release_on_exit(&self) {
+        *self.state.lock() = State::Exit;
+        // The pane map is let go of before the panes are woken and before the
+        // queue is touched.
+        let active_locks: Vec<_> = {
+            let pane_map = self.remote_panes.lock();
+            pane_map
+                .values()
+                .map(|pane| Arc::clone(&pane.lock().active_lock))
+                .collect()
+        };
+        for active_lock in active_locks {
+            let (lock, condvar) = &*active_lock;
+            *lock.lock() = true;
+            condvar.notify_all();
+        }
+        self.cmd_queue.as_ref().lock().clear();
+        // A dropped promise fails its future: the splits that wait for a pane
+        // that will not come are told so.
+        let splits = std::mem::take(&mut *self.pending_splits.lock());
+        drop(splits);
+    }
+
+    /// Asks tmux for a split and returns the future of the pane that comes of it.
+    pub(crate) fn request_split(
+        &self,
+        tab: TabId,
+        pane_id: PaneId,
+        split_request: SplitRequest,
+    ) -> anyhow::Result<onlyterm_promise::Future<TmuxPaneId>> {
+        let mut promise = onlyterm_promise::Promise::new();
+        let future = promise.get_future().expect("a new promise has its future");
+        let mut pending_splits = self.pending_splits.lock();
+        anyhow::ensure!(
+            *self.state.lock() != State::Exit,
+            "the tmux session has ended"
+        );
+        self.split_tmux_pane(tab, pane_id, split_request)?;
+        pending_splits.push_back(promise);
+        Ok(future)
+    }
+
+    /// A pane came up for the oldest split: commands are answered in the order
+    /// they were sent, so that is the split it belongs to.
+    pub(crate) fn complete_oldest_split(&self, pane: TmuxPaneId) {
+        let promise = self.pending_splits.lock().pop_front();
+        if let Some(mut promise) = promise {
+            promise.ok(pane);
+        }
+    }
+
+    /// tmux refused the oldest split: its waiter gets the error.
+    pub(crate) fn fail_oldest_split(&self, error: anyhow::Error) {
+        let promise = self.pending_splits.lock().pop_front();
+        if let Some(mut promise) = promise {
+            promise.err(error);
         }
     }
 
@@ -386,21 +466,9 @@ impl Domain for TmuxDomain {
         pane_id: PaneId,
         split_request: SplitRequest,
     ) -> anyhow::Result<Arc<dyn Pane>> {
-        let mut promise = onlyterm_promise::Promise::new();
-        if let Some(future) = promise.get_future() {
-            {
-                let mut pending_splits = self.inner.pending_splits.lock();
-                let _ = self.inner.split_tmux_pane(tab, pane_id, split_request)?;
-                pending_splits.push_back(promise);
-            }
-
-            if let Ok(id) = future.await {
-                let pane = self.inner.split_pane(tab, pane_id, id, split_request);
-                return pane;
-            }
-        }
-
-        anyhow::bail!("Split_pane failed");
+        let future = self.inner.request_split(tab, pane_id, split_request)?;
+        let id = future.await.context("tmux did not make the new pane")?;
+        self.inner.split_pane(tab, pane_id, id, split_request)
     }
 
     async fn spawn_pane(
