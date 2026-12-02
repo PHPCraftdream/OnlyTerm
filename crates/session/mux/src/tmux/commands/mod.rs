@@ -131,6 +131,8 @@ mod windows;
 
 pub(crate) use panes::{Resize, SendKeys, SplitPane};
 pub(crate) use queries::{ListAllPanes, ListAllWindows, ListCommands};
+#[cfg(test)]
+pub(crate) use sync::wants_notification;
 pub(crate) use windows::NewWindow;
 
 #[cfg(test)]

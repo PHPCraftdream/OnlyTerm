@@ -44,7 +44,7 @@ impl TerminalState {
             }
             let (red, green, blue) = foreground_color.to_tuple_rgb8();
             for bitno in 0..6 {
-                if y + bitno >= height {
+                if y.saturating_add(bitno) >= height {
                     break;
                 }
                 let on = (d & (1 << bitno)) != 0;
@@ -58,20 +58,24 @@ impl TerminalState {
             match d {
                 SixelData::Data(d) => {
                     emit_sixel(d, &foreground_color, x, y);
-                    x += 1;
+                    x = x.saturating_add(1);
                 }
 
                 SixelData::Repeat { repeat_count, data } => {
-                    for _ in 0..*repeat_count {
-                        emit_sixel(data, &foreground_color, x, y);
-                        x += 1;
+                    // Only the part of the run that is inside the image is
+                    // drawn; the part beyond its right edge is skipped, not
+                    // stepped through one pixel at a time.
+                    let visible = width.saturating_sub(x).min(*repeat_count);
+                    for offset in 0..visible {
+                        emit_sixel(data, &foreground_color, x + offset, y);
                     }
+                    x = x.saturating_add(*repeat_count);
                 }
 
                 SixelData::CarriageReturn => x = 0,
                 SixelData::NewLine => {
                     x = 0;
-                    y += 6;
+                    y = y.saturating_add(6);
                 }
 
                 SixelData::DefineColorMapRGB { color_number, rgb } => {

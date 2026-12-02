@@ -125,6 +125,40 @@ impl FromRawHandle for OwnedHandle {
 }
 
 impl OwnedHandle {
+    /// Take over a handle that something else owns and gives up: a `File`,
+    /// the pipe of a child process, or the standard library's own
+    /// `OwnedHandle`. The type says that the handle is owned, so nothing is
+    /// left behind that could close it again.
+    ///
+    /// A bare `HANDLE` is not accepted here: nothing says that the caller owns
+    /// it. To take one over, use the unsafe `FromRawHandle::from_raw_handle`,
+    /// which puts that claim on the caller.
+    ///
+    /// A type that only implements `IntoRawHandle` does not qualify, since
+    /// that trait does not promise that the handle is not borrowed:
+    ///
+    /// ```compile_fail
+    /// use filedescriptor::OwnedHandle;
+    /// use std::os::windows::io::{IntoRawHandle, RawHandle};
+    ///
+    /// struct Borrowed(RawHandle);
+    /// impl IntoRawHandle for Borrowed {
+    ///     fn into_raw_handle(self) -> RawHandle {
+    ///         self.0
+    ///     }
+    /// }
+    ///
+    /// OwnedHandle::new(Borrowed(std::ptr::null_mut()));
+    /// ```
+    pub fn new<F: Into<std::os::windows::io::OwnedHandle>>(f: F) -> Self {
+        let owned: std::os::windows::io::OwnedHandle = f.into();
+        let handle = owned.into_raw_handle();
+        Self {
+            handle,
+            handle_type: Self::probe_handle_type(handle),
+        }
+    }
+
     #[inline]
     pub(crate) fn dup_impl<F: AsRawFileDescriptor>(f: &F, handle_type: HandleType) -> Result<Self> {
         let handle = f.as_raw_file_descriptor();

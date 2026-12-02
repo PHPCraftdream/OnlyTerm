@@ -521,6 +521,14 @@ pub enum ImageCellError {
 pub struct ImageData {
     data: Mutex<ImageDataType>,
     hash: [u8; 32],
+    /// How much faster an animation plays than its file says, as the bits of
+    /// an f32. It is how the image is shown, not what it is: it is not part of
+    /// what is sent over the mux protocol.
+    #[cfg_attr(
+        feature = "use_serde",
+        serde(skip, default = "ImageData::default_speed_bits")
+    )]
+    speed_bits: std::sync::atomic::AtomicU32,
 }
 
 struct HexSlice<'a>(&'a [u8]);
@@ -549,6 +557,9 @@ impl PartialEq for ImageData {
     }
 }
 
+#[cfg(test)]
+mod speed_tests;
+
 impl ImageData {
     /// Create a new ImageData struct with the provided raw data.
     pub fn with_raw_data(data: Vec<u8>) -> Self {
@@ -560,6 +571,7 @@ impl ImageData {
         Self {
             data: Mutex::new(data),
             hash,
+            speed_bits: Self::default_speed_bits(),
         }
     }
 
@@ -568,6 +580,30 @@ impl ImageData {
         Self {
             data: Mutex::new(data),
             hash,
+            speed_bits: Self::default_speed_bits(),
+        }
+    }
+
+    fn default_speed_bits() -> std::sync::atomic::AtomicU32 {
+        std::sync::atomic::AtomicU32::new(1.0f32.to_bits())
+    }
+
+    /// How much faster the animation plays than its file says: 2 plays it
+    /// twice as fast, 1 (unless set otherwise) as it is. It applies to the
+    /// frames as they are shown, whether they are decoded yet or not.
+    pub fn speed(&self) -> f32 {
+        f32::from_bits(self.speed_bits.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Sets the speed. It has to be positive and finite: anything else would
+    /// stop the animation or break its timing, and is refused.
+    pub fn set_speed(&self, speed: f32) -> bool {
+        if speed.is_finite() && speed > 0.0 {
+            self.speed_bits
+                .store(speed.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            true
+        } else {
+            false
         }
     }
 

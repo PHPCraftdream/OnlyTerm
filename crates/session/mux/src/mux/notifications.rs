@@ -11,6 +11,12 @@ impl Mux {
             .insert(sub_id, Arc::new(subscriber));
     }
 
+    /// How many subscribers there are.
+    #[cfg(test)]
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.subscribers.read().len()
+    }
+
     pub fn notify(&self, notification: MuxNotification) {
         let mut notification = notification;
         // Consecutive rounds delivered synchronously in this call, without

@@ -13,7 +13,31 @@ use std::sync::Arc;
 pub struct PlacementInfo {
     pub first_row: StableRowIndex,
     pub rows: usize,
+    pub first_col: usize,
     pub cols: usize,
+    pub z_index: i32,
+}
+
+impl PlacementInfo {
+    /// Whether the cell at `col` and the stable row `row` is part of the placement.
+    pub fn covers(&self, col: usize, row: StableRowIndex) -> bool {
+        self.covers_col(col) && self.covers_row(row)
+    }
+
+    pub fn covers_col(&self, col: usize) -> bool {
+        col >= self.first_col && col - self.first_col < self.cols
+    }
+
+    pub fn covers_row(&self, row: StableRowIndex) -> bool {
+        row >= self.first_row && row - self.first_row < self.rows as StableRowIndex
+    }
+}
+
+/// `cells * cell_pixels * image / draw`, held in a u32 without overflowing and
+/// never 0: it is what texture coordinates are divided by.
+fn scaled_divisor(cells: usize, cell_pixels: usize, image: u32, draw: u32) -> u32 {
+    let value = cells as u128 * cell_pixels as u128 * u128::from(image) / u128::from(draw.max(1));
+    u32::try_from(value).unwrap_or(u32::MAX).max(1)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -124,7 +148,7 @@ impl TerminalState {
                 (
                     cols,
                     0,
-                    (cols * cell_pixel_width) as u32 * params.image_width / draw_width,
+                    scaled_divisor(cols, cell_pixel_width, params.image_width, draw_width),
                 )
             })
             .unwrap_or_else(|| {
@@ -140,7 +164,7 @@ impl TerminalState {
                 (
                     rows,
                     0,
-                    (rows * cell_pixel_height) as u32 * params.image_height / draw_height,
+                    scaled_divisor(rows, cell_pixel_height, params.image_height, draw_height),
                 )
             })
             .unwrap_or_else(|| {
@@ -162,8 +186,14 @@ impl TerminalState {
 
         let cursor_x = self.cursor.x;
 
-        let width_in_cells = fullcells_width + one_or_zero::<usize>(remainder_width_cell > 0);
-        let height_in_cells = fullcells_height + one_or_zero::<usize>(remainder_height_cell > 0);
+        // The size asked for scales the image; it is not how many cells are
+        // filled in. Only the cells that are on the screen are: a small image
+        // asked to span a million columns or rows would otherwise step through
+        // them all, and the rows would scroll the screen that many times.
+        let width_in_cells = (fullcells_width + one_or_zero::<usize>(remainder_width_cell > 0))
+            .min(physical_cols.saturating_sub(self.cursor.x));
+        let height_in_cells =
+            (fullcells_height + one_or_zero::<usize>(remainder_height_cell > 0)).min(physical_rows);
         let height_in_cells = if params.do_not_move_cursor {
             height_in_cells.min(self.screen().physical_rows - self.cursor.y as usize)
         } else {
@@ -278,7 +308,9 @@ impl TerminalState {
         Ok(PlacementInfo {
             first_row,
             rows: height_in_cells,
+            first_col: cursor_x,
             cols: width_in_cells,
+            z_index: params.z_index,
         })
     }
 

@@ -1,3 +1,4 @@
+use super::frame_speed::scale_frame_duration;
 use super::image_decode::{decoded_pixels, DecodedPixelsHandle, IMAGE_DECODE_POLL_INTERVAL};
 use super::*;
 
@@ -326,6 +327,9 @@ impl GlyphCache {
             h: decoded.image.data(),
             current_frame: *decoded.current_frame.borrow(),
         };
+        handle
+            .check_frames()
+            .context("the image data does not match the image dimensions")?;
 
         let scale_down = match allow_image {
             AllowImage::Scale(n) => Some(n),
@@ -350,6 +354,7 @@ impl GlyphCache {
                 durations,
                 ..
             } => {
+                let speed = decoded.image.speed();
                 let mut next = None;
                 let mut decoded_frame_start = decoded.frame_start.borrow_mut();
                 let mut decoded_current_frame = decoded.current_frame.borrow_mut();
@@ -367,7 +372,8 @@ impl GlyphCache {
                     // frame, so we want to avoid that.
                     // <https://github.com/wezterm/wezterm/issues/3260>
                     let mut next_due = *decoded_frame_start
-                        + durations[*decoded_current_frame].max(min_frame_duration);
+                        + scale_frame_duration(durations[*decoded_current_frame], speed)
+                            .max(min_frame_duration);
                     if now >= next_due {
                         // Advance to next frame
                         *decoded_current_frame += 1;
@@ -380,7 +386,8 @@ impl GlyphCache {
                         }
                         *decoded_frame_start = now;
                         next_due = *decoded_frame_start
-                            + durations[*decoded_current_frame].max(min_frame_duration);
+                            + scale_frame_duration(durations[*decoded_current_frame], speed)
+                                .max(min_frame_duration);
                         handle.current_frame = *decoded_current_frame;
                     }
 
@@ -403,7 +410,8 @@ impl GlyphCache {
                     sprite,
                     Some(
                         *decoded_frame_start
-                            + durations[*decoded_current_frame].max(min_frame_duration),
+                            + scale_frame_duration(durations[*decoded_current_frame], speed)
+                                .max(min_frame_duration),
                     ),
                     LoadState::Loaded,
                 ))
@@ -413,6 +421,7 @@ impl GlyphCache {
                 let frames = frames.as_mut().expect("to have frames");
                 frames.poll_refills();
 
+                let speed = decoded.image.speed();
                 let mut decoded_frame_start = decoded.frame_start.borrow_mut();
                 let mut decoded_current_frame = decoded.current_frame.borrow_mut();
 
@@ -449,15 +458,17 @@ impl GlyphCache {
                     // its neighbor while we are rendering the entire terminal
                     // frame, so we want to avoid that.
                     // <https://github.com/wezterm/wezterm/issues/3260>
-                    let mut next_due =
-                        *decoded_frame_start + frames.frame_duration().max(min_frame_duration);
+                    let mut next_due = *decoded_frame_start
+                        + scale_frame_duration(frames.frame_duration(), speed)
+                            .max(min_frame_duration);
                     if !was_loading && now >= next_due {
                         // Advance to next frame
                         if frames.load_next_frame() {
                             *decoded_current_frame += 1;
                             *decoded_frame_start = now;
                             next_due = *decoded_frame_start
-                                + frames.frame_duration().max(min_frame_duration);
+                                + scale_frame_duration(frames.frame_duration(), speed)
+                                    .max(min_frame_duration);
                             handle.current_frame = *decoded_current_frame;
                         } else {
                             // An animated decoder can finish the first frame
