@@ -1,5 +1,5 @@
 use clap::Parser;
-use std::io::{Read, Result};
+use std::io::{ErrorKind, Read, Result, Write};
 use termwiz::escape::parser::Parser as TWParser;
 use termwiz::escape::{Action, ControlCode};
 
@@ -15,17 +15,31 @@ struct Opt {}
 
 fn main() -> Result<()> {
     let _ = Opt::parse();
-    let mut buf = [0u8; 4096];
+    run(std::io::stdin().lock(), std::io::stdout().lock())
+}
 
+/// Copies `input` to `output` with the escape sequences removed. An output that
+/// has been closed (the reader of the pipe went away, as with `| head -1`) is a
+/// normal end, not an error and not a panic.
+fn run(mut input: impl Read, mut output: impl Write) -> Result<()> {
+    let mut buf = [0u8; 4096];
     let mut parser = TWParser::new();
 
     loop {
-        let len = std::io::stdin().read(&mut buf)?;
+        let len = input.read(&mut buf)?;
         if len == 0 {
-            return Ok(());
+            return closed_is_fine(output.flush());
         }
+        if let Err(err) = output.write_all(strip(&mut parser, &buf[0..len]).as_bytes()) {
+            return closed_is_fine(Err(err));
+        }
+    }
+}
 
-        print!("{}", strip(&mut parser, &buf[0..len]));
+fn closed_is_fine(result: Result<()>) -> Result<()> {
+    match result {
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+        other => other,
     }
 }
 
@@ -51,6 +65,38 @@ fn strip(parser: &mut TWParser, bytes: &[u8]) -> String {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// A writer whose reader has gone away.
+    struct Failing(ErrorKind);
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> Result<()> {
+            Err(self.0.into())
+        }
+    }
+
+    #[test]
+    fn a_closed_output_ends_quietly() {
+        let input = &b"\x1b[31mhello\x1b[0m world"[..];
+        assert!(run(input, Failing(ErrorKind::BrokenPipe)).is_ok());
+    }
+
+    #[test]
+    fn other_output_errors_are_returned() {
+        let input = &b"hello"[..];
+        let err = run(input, Failing(ErrorKind::PermissionDenied)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn run_writes_the_stripped_text() {
+        let mut out = vec![];
+        run(&b"\x1b[1mbold\x1b[0m text\n"[..], &mut out).unwrap();
+        assert_eq!(out, b"bold text\n");
+    }
 
     #[test]
     fn keeps_text_runs_and_strips_escapes() {

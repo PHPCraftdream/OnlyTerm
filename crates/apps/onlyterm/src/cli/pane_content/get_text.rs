@@ -3,6 +3,7 @@ use onlyterm_client::client::Client;
 use onlyterm_mux::pane::PaneId;
 use onlyterm_term::{ScrollbackOrVisibleRowIndex, StableRowIndex};
 use onlyterm_termwiz_funcs::lines_to_escapes;
+use std::io::{ErrorKind, Write};
 
 #[derive(Debug, Parser, Clone)]
 pub struct GetText {
@@ -88,11 +89,69 @@ impl GetText {
             .map(|(_idx, line)| line)
             .collect();
 
-        if self.escapes {
-            println!("{}", lines_to_escapes(lines)?);
+        let mut out = std::io::stdout().lock();
+        let written = if self.escapes {
+            writeln!(out, "{}", lines_to_escapes(lines)?)
         } else {
-            lines.iter().for_each(|line| println!("{}", line.as_str()));
+            write_lines(&mut out, lines.iter().map(|line| line.as_str()))
+        };
+        closed_is_fine(written)
+    }
+}
+
+fn write_lines<'a>(
+    out: &mut impl Write,
+    lines: impl Iterator<Item = std::borrow::Cow<'a, str>>,
+) -> std::io::Result<()> {
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
+}
+
+/// An output that has been closed (`| head -1`) is a normal end, not a panic.
+fn closed_is_fine(result: std::io::Result<()>) -> anyhow::Result<()> {
+    match result {
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+        other => Ok(other?),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    struct Failing(ErrorKind);
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
         }
-        Ok(())
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(self.0.into())
+        }
+    }
+
+    fn lines() -> impl Iterator<Item = std::borrow::Cow<'static, str>> {
+        ["one", "two"].into_iter().map(std::borrow::Cow::Borrowed)
+    }
+
+    #[test]
+    fn lines_are_written_one_per_line() {
+        let mut out = vec![];
+        write_lines(&mut out, lines()).unwrap();
+        assert_eq!(out, b"one\ntwo\n");
+    }
+
+    #[test]
+    fn a_closed_output_is_a_normal_end() {
+        let written = write_lines(&mut Failing(ErrorKind::BrokenPipe), lines());
+        assert!(closed_is_fine(written).is_ok());
+    }
+
+    #[test]
+    fn other_output_errors_are_reported() {
+        let written = write_lines(&mut Failing(ErrorKind::PermissionDenied), lines());
+        assert!(closed_is_fine(written).is_err());
     }
 }
