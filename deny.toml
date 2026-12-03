@@ -78,8 +78,6 @@ ignore = [
     { id = "RUSTSEC-2025-0056", reason = "adler 1.0.2 (via miniz_oxide): adler crate is unmaintained, use adler2 instead" },
     { id = "RUSTSEC-2026-0190", reason = "anyhow 1.0.102 (via several crates): Unsoundness in `Error::downcast_mut()`" },
     { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.44 (via several crates): chrono is unmaintained" },
-    { id = "RUSTSEC-2026-0204", reason = "crossbeam-epoch 0.9.18 (via crossbeam, crossbeam-deque): Invalid pointer dereference in `fmt::Pointer` impl for `Atomic` and `Shared` when the underlying pointer is invalid" },
-    { id = "RUSTSEC-2026-0258", reason = "h2 0.4.14 (via hyper, reqwest): h2 unbounded empty DATA frames" },
     { id = "RUSTSEC-2026-0574", reason = "heapless 0.8.0 (via vtparse): `FindMutView::pop` after mutating the value would lead to a use after free" },
     { id = "RUSTSEC-2026-0575", reason = "heapless 0.8.0 (via vtparse): `Spsc::peek` used `Relaxed` ordering where it should have use `Acquire`" },
     { id = "RUSTSEC-2026-0576", reason = "heapless 0.8.0 (via vtparse): `IndexMap::truncate` could lead to an inconsistent state" },
@@ -93,16 +91,9 @@ ignore = [
     { id = "RUSTSEC-2026-0253", reason = "lru 0.16.4 (via onlyterm-client, onlyterm-color-funcs, onlyterm-gui, onlyterm-term): Potential use-after-free due to lack of panic safety in `LruCache::pop()`" },
     { id = "RUSTSEC-2026-0186", reason = "memmap2 0.9.10 (via onlyterm-font): Unchecked pointer offset in crate `memmap2`" },
     { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 (via metal, rav1e): paste - no longer maintained" },
-    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.38.4 (via plist): Quadratic run time when checking a start tag for duplicate attribute names" },
-    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.38.4 (via plist): Unbounded namespace-declaration allocation in `NsReader` enables memory-exhaustion denial of service" },
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz 0.20.1 (via onlyterm-font): `rustybuzz` is unmaintained" },
     { id = "RUSTSEC-2026-0386", reason = "tokio 1.52.3 (via several crates): `AsyncFd::new` and related constructors violate I/O safety" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.25.1 (via onlyterm-font, rustybuzz): `ttf-parser` is unmaintained" },
-    { id = "RUSTSEC-2026-0592", reason = "url 2.5.8 (via several crates): Stack overflow in `Url::origin()` on nested `blob:` URLs" },
-    { crate = "async-executor@1.14.0", reason = "yanked on crates.io; take its replacement with the next dependency update" },
-    { crate = "chacha20@0.10.1", reason = "yanked on crates.io; take its replacement with the next dependency update" },
-    { crate = "pin-project-lite@0.2.17", reason = "yanked on crates.io; take its replacement with the next dependency update" },
-    { crate = "spin@0.9.8", reason = "yanked on crates.io; take its replacement with the next dependency update" },
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.
