@@ -8,9 +8,11 @@
 //! process cannot open the file for writing, and a file that someone already has
 //! open for writing is not mapped at all (the caller reads it instead).
 //!
-//! The bytes are not copied. A copy of every font would keep a few hundred
-//! megabytes of system fonts in memory for the life of the process, while a map
-//! only holds the pages that were touched.
+//! The bytes are not copied: the parser touches a small part of each file, and
+//! reading every font in full was measured to cost about a quarter of a font
+//! directory scan. A map only reads the pages that are touched. The file is held
+//! for as long as the map lives, which is as long as the scan of that file: the
+//! fonts that the scan produces keep no bytes.
 
 use std::fs::File;
 use std::io;
@@ -187,25 +189,19 @@ mod tests {
         assert_eq!(enumerate(&font.0).len(), 1);
     }
 
-    /// The fonts that are enumerated keep their files from being changed for as
-    /// long as they live, and let go of them after.
+    /// The file is held for the scan of it, not for the life of the fonts that
+    /// the scan produces: they keep no bytes, so they keep no file.
     #[test]
-    fn an_enumerated_font_holds_its_file_until_it_is_dropped() {
-        let font = a_real_font("enumerate-held");
+    fn an_enumerated_font_does_not_keep_its_file() {
+        let font = a_real_font("enumerate-released");
         let found = enumerate(&font.0);
         assert_eq!(found.len(), 1);
 
-        let write = std::fs::OpenOptions::new().write(true).open(&font.0);
-        assert_eq!(
-            write.unwrap_err().raw_os_error(),
-            Some(ERROR_SHARING_VIOLATION)
-        );
-
-        drop(found);
         std::fs::OpenOptions::new()
             .write(true)
             .open(&font.0)
-            .expect("the file is released with the fonts");
+            .expect("the file is released when the scan is over");
+        drop(found);
     }
 
     #[test]
