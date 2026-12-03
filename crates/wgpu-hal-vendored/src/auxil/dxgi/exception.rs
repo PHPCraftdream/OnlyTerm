@@ -233,7 +233,7 @@ unsafe fn read_debug_message(wide: bool, length: usize, pointer: usize) -> Optio
         return None;
     }
     if wide {
-        if pointer % core::mem::align_of::<u16>() != 0 {
+        if pointer % align_of::<u16>() != 0 {
             return None;
         }
         // SAFETY: the caller guarantees `length` readable `u16`s at `pointer`.
