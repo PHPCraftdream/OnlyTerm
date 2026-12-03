@@ -104,7 +104,13 @@ fn main() {
         .nth(3)
         .expect("crate must remain under crates/<group>/<package>");
     let tag_path = repo_dir.join(".tag");
-    println!("cargo:rerun-if-changed={}", tag_path.display());
+    // Cargo treats a missing path as changed, so naming an absent `.tag` would
+    // rerun this script (and rebuild everything after it) on every build. CI
+    // writes the file before it builds; a copy that appears later is picked up
+    // when HEAD moves.
+    if tag_path.exists() {
+        println!("cargo:rerun-if-changed={}", tag_path.display());
+    }
     if let Ok(tag) = std::fs::read(&tag_path) {
         if let Ok(s) = String::from_utf8(tag) {
             ci_tag = s.trim().to_string();

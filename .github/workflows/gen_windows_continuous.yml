@@ -79,6 +79,9 @@ jobs:
       - name: "Test"
         shell: cmd
         run: "cargo nextest run --config .cargo/vendor.toml --all --no-fail-fast --locked"
+      - name: "Doc tests"
+        shell: cmd
+        run: "cargo --config .cargo/vendor.toml test --doc --all --locked"
       - name: "Package"
         shell: bash
         run: "bash ci/deploy.sh"

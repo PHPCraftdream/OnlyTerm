@@ -34,11 +34,12 @@ jobs:
           command: check bans licenses sources
           arguments: --locked
 
-  # Informational: a new advisory must not turn unrelated pull requests red.
-  # Read the result in the run's log.
+  # Mandatory. The advisories that the graph already had are listed with their
+  # reasons in deny.toml, so this fails only for a new one (or a newly yanked
+  # version): fix it, or list it there with a reason. It runs when the graph or
+  # deny.toml changes, and weekly, since advisories appear without any change here.
   advisories:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@v7

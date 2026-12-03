@@ -432,7 +432,13 @@ rustup default {toolchain}
             # Install cargo-nextest
             InstallCrateStep("cargo-nextest", key=self.name, version="=0.9.152"),
             # Run tests
-            RunStep(name="Test", run=run, shell="cmd")
+            RunStep(name="Test", run=run, shell="cmd"),
+            # nextest does not run doctests
+            RunStep(
+                name="Doc tests",
+                run="cargo --config .cargo/vendor.toml test --doc --all --locked",
+                shell="cmd",
+            ),
         ]
 
     def package(self, trusted=False, from_tag=False):

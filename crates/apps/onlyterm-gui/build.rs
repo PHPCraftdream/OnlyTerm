@@ -47,7 +47,11 @@ fn main() {
         // version number that we report in onlyterm -h.
         let mut ci_tag = String::new();
         let tag_path = repo_dir.join(".tag");
-        println!("cargo:rerun-if-changed={}", tag_path.display());
+        // Cargo treats a missing path as changed: an absent `.tag` must not be
+        // named, or this script reruns on every build.
+        if tag_path.exists() {
+            println!("cargo:rerun-if-changed={}", tag_path.display());
+        }
         if let Ok(tag) = std::fs::read(&tag_path) {
             if let Ok(s) = String::from_utf8(tag) {
                 ci_tag = s.trim().to_string();
@@ -172,10 +176,14 @@ fn main() {
 
         let rcfile_name = Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("resource.rc");
         let mut rcfile = std::fs::File::create(&rcfile_name).unwrap();
-        println!(
-            "cargo:rerun-if-changed={}",
-            windows_dir.join("terminal.ico").display()
-        );
+        // The resources that the script below compiles in: a change to one of
+        // them must rebuild the executable's resource.
+        for input in ["terminal.ico", "manifest.manifest"] {
+            println!(
+                "cargo:rerun-if-changed={}",
+                windows_dir.join(input).display()
+            );
+        }
         write!(
             rcfile,
             r#"
