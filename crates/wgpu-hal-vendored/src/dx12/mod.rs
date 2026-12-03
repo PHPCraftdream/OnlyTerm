@@ -655,19 +655,14 @@ pub struct Device {
     mem_allocator: Arc<Mutex<Allocator>>,
     dxc_container: Option<Arc<shader_compilation::DxcContainer>>,
     counters: Arc<wgt::HalCounters>,
+    // The last field, so that it is dropped last: the messages that the
+    // release of the other fields produces are still logged.
+    _exception_handler: Option<auxil::dxgi::exception::ExceptionHandlerGuard>,
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
         self.rtv_pool.lock().free_handle(self.null_rtv_handle);
-        if self
-            .shared
-            .private_caps
-            .instance_flags
-            .contains(wgt::InstanceFlags::VALIDATION)
-        {
-            auxil::dxgi::exception::unregister_exception_handler();
-        }
     }
 }
 
