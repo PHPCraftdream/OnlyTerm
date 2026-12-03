@@ -30,7 +30,7 @@
 //! ## Coverage
 //!
 //! `ktav::value::Value` has exactly the variants documented at
-//! <https://docs.rs/ktav/0.6.1/ktav/value/value/enum.Value.html>; the
+//! <https://docs.rs/ktav/0.8.1/ktav/value/enum.Value.html>; the
 //! mapping below is total (this conversion never fails):
 //!
 //! | ktav variant           | onlyterm_dynamic::Value                    |
@@ -126,6 +126,41 @@ mod test {
                     Some(&DynValue::F64(ordered_float::OrderedFloat(3.5)))
                 );
                 assert_eq!(obj.get_by_str("neg"), Some(&DynValue::I64(-7)));
+            }
+            other => panic!("expected object, got {:?}", other),
+        }
+    }
+
+    /// Since ktav 0.8 a decimal with a redundant leading zero is a string, so
+    /// a zero-padded value is not turned into a number that loses its zeros.
+    #[test]
+    fn a_zero_padded_decimal_stays_a_string() {
+        let v = parse("zip: 01234\nplain: 0\nhex: 0x1A\n");
+        match ktav_value_to_dynamic(&v) {
+            DynValue::Object(obj) => {
+                assert_eq!(
+                    obj.get_by_str("zip"),
+                    Some(&DynValue::String("01234".to_string()))
+                );
+                assert_eq!(obj.get_by_str("plain"), Some(&DynValue::I64(0)));
+                assert_eq!(obj.get_by_str("hex"), Some(&DynValue::I64(26)));
+            }
+            other => panic!("expected object, got {:?}", other),
+        }
+    }
+
+    /// An integer outside the `i64` range is kept as its digits, not wrapped
+    /// or turned into a float.
+    #[test]
+    fn an_integer_outside_i64_stays_a_string() {
+        let v = parse("big: 18446744073709551615\nedge: 9223372036854775807\n");
+        match ktav_value_to_dynamic(&v) {
+            DynValue::Object(obj) => {
+                assert_eq!(
+                    obj.get_by_str("big"),
+                    Some(&DynValue::String("18446744073709551615".to_string()))
+                );
+                assert_eq!(obj.get_by_str("edge"), Some(&DynValue::I64(i64::MAX)));
             }
             other => panic!("expected object, got {:?}", other),
         }
