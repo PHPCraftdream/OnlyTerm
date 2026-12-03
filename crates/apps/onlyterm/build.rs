@@ -12,6 +12,11 @@ fn main() {
             .map(Path::to_path_buf)
             .unwrap();
         let windows_dir = repo_dir.join("assets").join("windows");
+        // The manifest that the resource below embeds.
+        println!(
+            "cargo:rerun-if-changed={}",
+            windows_dir.join("console.manifest").display()
+        );
 
         let rcfile_name = Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("resource.rc");
         let mut rcfile = std::fs::File::create(&rcfile_name).unwrap();
