@@ -10,7 +10,10 @@
   release's thin-LTO + codegen-units=1, which cost several extra
   single-threaded minutes per build for runtime perf this local loop doesn't
   need -- real releases still build with plain --release, see
-  ci/generate-workflows.py), then hot-swaps the fresh binaries plus their
+  ci/generate-workflows.py), against a private sccache server that lives only
+  for the build (when sccache is installed), so that a job limit on this
+  script (win-nice `capc`) also covers the compiling (see
+  ci/sccache-server.ps1), then hot-swaps the fresh binaries plus their
   runtime dependencies
   (conpty.dll, OpenConsole.exe, strip-ansi-escapes.exe) and .pdb files into
   the install directory, configures Windows Error Reporting for full crash
@@ -119,6 +122,8 @@ Start-Transcript -Path $TranscriptPath -Force | Out-Null
 
 try {
 
+. (Join-Path $PSScriptRoot "sccache-server.ps1")
+
 # ---------------------------------------------------------------------------
 # Locate the repo root (this script lives in <repo>\ci\dev-install.ps1) and
 # the build output directory resolved by Cargo.
@@ -159,7 +164,16 @@ if (-not $SkipBuild) {
     # extra single-threaded minutes on every build for runtime perf this local
     # loop doesn't need. Real releases (ci/generate-workflows.py) still build
     # with plain `--release`.
+    #
+    # With sccache as the rustc wrapper, the compiling is done by the sccache
+    # server that is already running, which an earlier build started and which
+    # is not a child of this one. A job limit on this script (win-nice `capc`)
+    # then covers only the clients, and the build runs outside it. So when
+    # sccache is installed the build gets a server of its own, started here and
+    # therefore inside the same job, and it ends with the build; a server that
+    # is already running is noted and left alone. See ci/sccache-server.ps1.
     Write-Host "`n==> cargo build --profile dev-install -p onlyterm -p onlyterm-gui -p onlyterm-mux-server -p strip-ansi-escapes" -ForegroundColor Cyan
+    $sccacheServer = Start-OwnSccacheServer
     Push-Location $RepoRoot
     try {
         & cargo build --profile dev-install -p onlyterm -p onlyterm-gui -p onlyterm-mux-server -p strip-ansi-escapes
@@ -168,6 +182,7 @@ if (-not $SkipBuild) {
         }
     } finally {
         Pop-Location
+        Stop-OwnSccacheServer $sccacheServer
     }
 } else {
     Write-Host "`n==> Skipping build (-SkipBuild); using whatever is already in $ReleaseDir" -ForegroundColor Yellow
