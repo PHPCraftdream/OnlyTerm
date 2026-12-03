@@ -5,13 +5,12 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Duration;
-use tar::Archive;
-use tempfile::NamedTempFile;
 
 mod base16;
 mod cache;
 mod gogh;
 mod iterm2;
+mod limits;
 mod scheme;
 mod sexy;
 
@@ -48,10 +47,9 @@ pub async fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
         return Ok(item.data);
     }
 
+    limits::check_url_str(url)?;
     println!("Going to request {url}");
-    let client = reqwest::Client::builder()
-        .user_agent("onlyterm-sync-color-schemes/1.0")
-        .build()?;
+    let client = limits::client()?;
 
     let response = client
         .get(url)
@@ -71,12 +69,13 @@ pub async fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
     }
 
     let status = response.status();
-
-    let data = response.bytes().await?.to_vec();
-
     if status != reqwest::StatusCode::OK {
-        anyhow::bail!("{}", String::from_utf8_lossy(&data));
+        anyhow::bail!("{url}: {status}");
     }
+
+    let data = limits::read_body(response, limits::MAX_BODY_BYTES)
+        .await
+        .with_context(|| format!("reading {url}"))?;
 
     updater.write(&data, ttl).context("assigning to cache")?;
     Ok(data)
@@ -321,58 +320,66 @@ impl SchemeSet {
             format!("{repo_url}/tarball/{branch}")
         };
         let tar_data = fetch_url(&tarball_url).await?;
-        let decoder = libflate::gzip::Decoder::new(tar_data.as_slice())?;
-        let mut tar = Archive::new(decoder);
-        for entry in tar.entries()? {
-            let mut entry = entry?;
-
-            if entry
-                .path()?
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s == "toml")
-                .unwrap_or(false)
-            {
-                let dest_file = NamedTempFile::new()?;
-                entry.unpack(dest_file.path())?;
-
-                let data = std::fs::read_to_string(dest_file.path())?;
-
-                match ColorSchemeFile::from_toml_str(&data) {
-                    Ok(mut scheme) => {
-                        let name = match scheme.metadata.name {
-                            Some(name) => name,
-                            None => entry
-                                .path()?
-                                .file_stem()
-                                .unwrap()
-                                .to_str()
-                                .unwrap()
-                                .to_string(),
-                        };
-                        let name = format!("{name}{suffix}");
-                        scheme.metadata.name = Some(name.clone());
-                        if scheme.metadata.origin_url.is_none() {
-                            scheme.metadata.origin_url = Some(repo_url.to_string());
-                        }
-                        apply_nightly_version(&mut scheme.metadata);
-
-                        let scheme = Scheme {
-                            name: name.clone(),
-                            file_name: None,
-                            data: scheme,
-                        };
-
-                        self.add(scheme);
-                    }
-                    Err(err) => {
-                        log::error!("{tarball_url}/{}: {err:#}", entry.path().unwrap().display());
-                    }
-                }
-            }
+        let found = {
+            let repo_url = repo_url.to_string();
+            let suffix = suffix.to_string();
+            let tarball_url = tarball_url.clone();
+            // The unpacking is blocking work: off the threads of the runtime.
+            tokio::task::spawn_blocking(move || {
+                toml_schemes(&tarball_url, &repo_url, &suffix, &tar_data)
+            })
+            .await??
+        };
+        for scheme in found {
+            self.add(scheme);
         }
         Ok(())
     }
+}
+
+/// The schemes in the `.toml` files of a gzipped tarball. A file that is not a
+/// scheme is logged and skipped; a tarball that cannot be read is an error.
+fn toml_schemes(
+    tarball_url: &str,
+    repo_url: &str,
+    suffix: &str,
+    tar_gz: &[u8],
+) -> anyhow::Result<Vec<Scheme>> {
+    let mut found = vec![];
+    limits::for_each_file(tar_gz, &["toml"], |path, data| {
+        let parsed = String::from_utf8(data)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| ColorSchemeFile::from_toml_str(&text));
+        match parsed {
+            Ok(mut scheme) => {
+                let name = match scheme.metadata.name {
+                    Some(name) => name,
+                    None => path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .context("a file name that is not text")?
+                        .to_string(),
+                };
+                let name = format!("{name}{suffix}");
+                scheme.metadata.name = Some(name.clone());
+                if scheme.metadata.origin_url.is_none() {
+                    scheme.metadata.origin_url = Some(repo_url.to_string());
+                }
+                apply_nightly_version(&mut scheme.metadata);
+
+                found.push(Scheme {
+                    name,
+                    file_name: None,
+                    data: scheme,
+                });
+            }
+            Err(err) => {
+                log::error!("{tarball_url}/{}: {err:#}", path.display());
+            }
+        }
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 #[tokio::main]
