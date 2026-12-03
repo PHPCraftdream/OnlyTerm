@@ -80,7 +80,7 @@ use swash::{Attributes, CacheKey, FontRef, Style};
 enum FontBytes {
     Owned(Box<[u8]>),
     Shared(SharedFontData),
-    Mapped(Arc<memmap2::Mmap>),
+    Mapped(Arc<crate::mapped_file::MappedFile>),
 }
 
 impl Deref for FontBytes {
@@ -302,8 +302,11 @@ impl SwashFontInfo {
     /// a collection can reuse the same mapping (cheap `Arc::clone`, no
     /// new syscall, no copy) instead of each sub-face mapping the file
     /// again.
-    pub(crate) fn from_mmap(mmap: Arc<memmap2::Mmap>, index: u32) -> anyhow::Result<Self> {
-        Self::from_font_bytes(FontBytes::Mapped(mmap), index)
+    pub(crate) fn from_mapped_file(
+        mapped: Arc<crate::mapped_file::MappedFile>,
+        index: u32,
+    ) -> anyhow::Result<Self> {
+        Self::from_font_bytes(FontBytes::Mapped(mapped), index)
     }
 
     /// Share immutable font bytes with other runtime font consumers.

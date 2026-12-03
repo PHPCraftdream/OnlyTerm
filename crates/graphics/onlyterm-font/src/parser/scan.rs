@@ -1,5 +1,6 @@
 use super::ParsedFont;
 use crate::locator::{FontDataHandle, FontDataSource, FontOrigin};
+use crate::mapped_file::MappedFile;
 use crate::swash_metrics::SwashFontInfo;
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use std::sync::Arc;
 /// for `BuiltIn`/`Memory` sources, which have no file to map, and as a
 /// fallback if mapping the file fails).
 enum ScanBytes {
-    Mapped(Arc<memmap2::Mmap>),
+    Mapped(Arc<MappedFile>),
     Owned(Box<[u8]>),
 }
 
@@ -26,7 +27,7 @@ impl std::ops::Deref for ScanBytes {
 impl ScanBytes {
     fn swash_font_info(&self, index: u32) -> anyhow::Result<SwashFontInfo> {
         match self {
-            ScanBytes::Mapped(m) => SwashFontInfo::from_mmap(Arc::clone(m), index),
+            ScanBytes::Mapped(m) => SwashFontInfo::from_mapped_file(Arc::clone(m), index),
             ScanBytes::Owned(b) => SwashFontInfo::from_data(b.clone(), index),
         }
     }
@@ -57,39 +58,20 @@ pub(crate) fn parse_and_collect_font_info(
     // they keep going through `load_data` (which is a cheap `Cow::Borrowed`
     // for them anyway, not a disk read).
     //
-    // SAFETY (of the `unsafe` mmap creation below): `memmap2::Mmap::map`
-    // is `unsafe` because the OS mapping aliases the file's contents
-    // directly -- if another process truncates or overwrites the file
-    // while it is mapped, dereferencing the map is formally UB (it can
-    // also raise SIGBUS on Unix for a truncation past EOF). This is
-    // considered acceptable here because: (1) this path is read-only and
-    // best-effort already -- `with_font_dirs`'s caller discards individual
-    // per-file errors and simply skips a file it can't parse, the same
-    // tolerance a torn/renamed-mid-scan file would hit; (2) the scan
-    // reads system/user font directories, which are not expected to be
-    // rewritten concurrently with a terminal starting up; and (3) on
-    // failure to create the mapping at all (e.g. permission issues, or a
-    // FAT/network filesystem that disallows mmap) we fall back to a
-    // regular full read below rather than erroring out, so the *number* of
-    // fonts discovered cannot regress even if mapping silently isn't
-    // available. A concurrent modification during the (much smaller)
-    // window where pages are actually touched can't be ruled out in
-    // principle, but is not meaningfully more likely than the same race
-    // already being possible against `std::fs::read` reading a file that's
-    // mid-write (which just produces truncated/torn *content*, not UB) --
-    // the difference here is one of theoretical soundness, not practical
-    // exposure, for a diagnostic/enumeration path that already tolerates
-    // per-file failures.
+    // The map is made by `MappedFile`, which holds the file open without
+    // write or delete sharing for as long as the map lives: the parser reads
+    // the bytes as a `&[u8]`, and they must not change under it. A file that
+    // someone has open for writing, or whose map cannot be made at all (a
+    // network or FAT file system, a permission), is read in full below instead,
+    // so the *number* of fonts discovered cannot regress. That read is a copy
+    // owned by this process.
     let data: ScanBytes = match source {
-        FontDataSource::OnDisk(path) => match std::fs::File::open(path) {
-            Ok(file) => {
-                // SAFETY: see the comment above this match.
-                match unsafe { memmap2::Mmap::map(&file) } {
-                    Ok(mmap) => ScanBytes::Mapped(Arc::new(mmap)),
-                    Err(_) => ScanBytes::Owned(source.load_data()?.into_owned().into_boxed_slice()),
-                }
+        FontDataSource::OnDisk(path) => match MappedFile::open(path) {
+            Ok(mapped) => ScanBytes::Mapped(Arc::new(mapped)),
+            Err(err) => {
+                log::debug!("{} is read, not mapped: {err}", path.display());
+                ScanBytes::Owned(source.load_data()?.into_owned().into_boxed_slice())
             }
-            Err(_) => ScanBytes::Owned(source.load_data()?.into_owned().into_boxed_slice()),
         },
         FontDataSource::BuiltIn { .. } | FontDataSource::Memory { .. } => {
             ScanBytes::Owned(source.load_data()?.into_owned().into_boxed_slice())

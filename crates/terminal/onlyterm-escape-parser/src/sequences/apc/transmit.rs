@@ -415,7 +415,7 @@ fn read_shared_memory_data(
 mod win {
     use winapi::um::handleapi::CloseHandle;
     use winapi::um::memoryapi::{
-        FILE_MAP_ALL_ACCESS, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery,
+        FILE_MAP_READ, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery,
     };
     use winapi::um::winnt::{HANDLE, MEMORY_BASIC_INFORMATION};
 
@@ -465,10 +465,13 @@ mod win {
     ) -> std::result::Result<std::vec::Vec<u8>, std::io::Error> {
         let wide_name = wide_string(name);
 
+        // Read access only: the image is read, never written, and the sender
+        // is another process.
+        //
         // SAFETY: `wide_name` is a valid null-terminated UTF-16 string owned
         // by this function for the duration of the call; failure is reported
         // via a null return and handled below, not through UB.
-        let handle = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, wide_name.as_ptr()) };
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, wide_name.as_ptr()) };
         if handle.is_null() {
             let err = std::io::Error::last_os_error();
             return Err(std::io::Error::other(format!(
@@ -481,7 +484,7 @@ mod win {
         // SAFETY: `handle_wrapper.handle` was just verified non-null above,
         // so it is a valid file-mapping handle; mapping the whole object
         // (size 0) is a plain FFI call, failure reported via null return.
-        let buf = unsafe { MapViewOfFile(handle_wrapper.handle, FILE_MAP_ALL_ACCESS, 0, 0, 0) };
+        let buf = unsafe { MapViewOfFile(handle_wrapper.handle, FILE_MAP_READ, 0, 0, 0) };
         if buf.is_null() {
             let err = std::io::Error::last_os_error();
             return Err(std::io::Error::other(format!(
@@ -529,12 +532,19 @@ mod win {
         // The whole object may be far larger than what is asked for; what is
         // copied is checked before the copy is made.
         super::check_transmission_len(size as u64)?;
+        // The sender may write to the object while it is copied, so it is
+        // copied through the raw pointer: a `&[u8]` over memory that changes
+        // under it is undefined behaviour, whatever is done with it.
+        let mut data = Vec::<u8>::with_capacity(size);
         // SAFETY: `offset < size` was checked above and `size` was clamped to
         // the region reported by `VirtualQuery`, so `[buf+offset, buf+offset+size)`
         // lies entirely within the mapped view; `shm` is still alive (dropped
-        // only after this function returns), keeping the mapping valid.
-        let buf_slice = unsafe { std::slice::from_raw_parts(shm.buf.add(offset), size) };
-        let data = buf_slice.to_vec();
+        // only after this function returns), keeping the mapping valid. `data`
+        // has room for `size` bytes and does not overlap the view.
+        unsafe {
+            std::ptr::copy_nonoverlapping(shm.buf.add(offset), data.as_mut_ptr(), size);
+            data.set_len(size);
+        }
 
         Ok(data)
     }
@@ -778,6 +788,85 @@ mod kitty_file_tests {
     fn a_relative_path_is_refused() {
         let err = trusted_local_path("image.png").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    /// A named shared memory object like the one a sender makes, for as long
+    /// as the value lives.
+    #[cfg(windows)]
+    struct SharedMemory {
+        name: String,
+        handle: winapi::um::winnt::HANDLE,
+    }
+
+    #[cfg(windows)]
+    impl SharedMemory {
+        fn with_contents(tag: &str, contents: &[u8]) -> Self {
+            use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+            use winapi::um::memoryapi::{
+                CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+            };
+            use winapi::um::winnt::PAGE_READWRITE;
+
+            let name = format!("onlyterm-test-shm-{}-{tag}", std::process::id());
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` is a null-terminated UTF-16 name that outlives the call.
+            let handle = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null_mut(),
+                    PAGE_READWRITE,
+                    0,
+                    contents.len() as u32,
+                    wide.as_ptr(),
+                )
+            };
+            assert!(!handle.is_null(), "CreateFileMappingW failed");
+            // SAFETY: `handle` is the mapping that was just created, of
+            // `contents.len()` bytes, and the view is unmapped right after the copy.
+            unsafe {
+                let view = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, contents.len());
+                assert!(!view.is_null(), "MapViewOfFile failed");
+                std::ptr::copy_nonoverlapping(contents.as_ptr(), view as *mut u8, contents.len());
+                UnmapViewOfFile(view);
+            }
+            Self { name, handle }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for SharedMemory {
+        fn drop(&mut self) {
+            // SAFETY: `handle` was returned by `CreateFileMappingW` and is closed once.
+            unsafe {
+                winapi::um::handleapi::CloseHandle(self.handle);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shared_memory_object_is_copied_whole_or_in_part() {
+        let object = SharedMemory::with_contents("copy", b"0123456789");
+        assert_eq!(
+            read_shared_memory_data(&object.name, Some(2), Some(3)).unwrap(),
+            b"234"
+        );
+        assert_eq!(
+            read_shared_memory_data(&object.name, None, Some(10)).unwrap(),
+            b"0123456789"
+        );
+        // Without a size the whole region is copied: it is as long as its pages.
+        let whole = read_shared_memory_data(&object.name, Some(8), None).unwrap();
+        assert_eq!(&whole[..2], b"89");
+        assert!(whole[2..].iter().all(|&byte| byte == 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_offset_past_a_shared_memory_object_is_an_error() {
+        let object = SharedMemory::with_contents("offset", b"0123456789");
+        let err = read_shared_memory_data(&object.name, Some(1 << 20), Some(1)).unwrap_err();
+        assert!(err.to_string().contains("offset"), "{err}");
     }
 
     /// Opening `\\host\share\x` makes this machine log on to `host`: it must not

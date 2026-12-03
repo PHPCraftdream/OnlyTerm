@@ -25,6 +25,7 @@ use thiserror::Error;
 pub mod db;
 #[path = "font/locator/mod.rs"]
 pub mod locator;
+pub(crate) mod mapped_file;
 pub mod parser;
 pub mod rasterizer;
 pub mod shaper;
