@@ -11,7 +11,7 @@ async fn fetch_base16_list() -> anyhow::Result<Vec<String>> {
     )
     .await?;
 
-    let mapping: HashMap<String, String> = serde_yaml::from_str(&data)?;
+    let mapping: HashMap<String, String> = serde_saphyr::from_str(&data)?;
     Ok(mapping.into_values().collect())
 }
 
