@@ -30,8 +30,11 @@ pub struct Base16Scheme {
 impl Base16Scheme {
     pub fn load_file<P: AsRef<Path> + std::fmt::Debug>(path: P) -> anyhow::Result<ColorSchemeFile> {
         let data = std::fs::read_to_string(&path).context(format!("read file {path:?}"))?;
+        Self::from_yaml_str(&data)
+    }
 
-        let scheme: Self = serde_yaml::from_str(&data)?;
+    pub fn from_yaml_str(data: &str) -> anyhow::Result<ColorSchemeFile> {
+        let scheme: Self = serde_saphyr::from_str(data)?;
 
         let base_0 = RgbaColor::try_from(scheme.base00)?;
         let base_1 = RgbaColor::try_from(scheme.base01)?;
@@ -84,5 +87,80 @@ impl Base16Scheme {
                 aliases: vec![],
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scheme_text(bases: [&str; 16]) -> String {
+        let mut text = String::from("scheme: \"Test Scheme\"\nauthor: \"Somebody\"\n");
+        for (index, value) in bases.iter().enumerate() {
+            text.push_str(&format!("base{index:02X}: {value}\n"));
+        }
+        text
+    }
+
+    fn color(hex: &str) -> RgbaColor {
+        RgbaColor::try_from(hex.to_string()).unwrap()
+    }
+
+    const QUOTED: [&str; 16] = [
+        "\"1d1f21\"",
+        "\"282a2e\"",
+        "\"373b41\"",
+        "\"969896\"",
+        "\"b4b7b4\"",
+        "\"c5c8c6\"",
+        "\"e0e0e0\"",
+        "\"ffffff\"",
+        "\"cc6666\"",
+        "\"de935f\"",
+        "\"f0c674\"",
+        "\"b5bd68\"",
+        "\"8abeb7\"",
+        "\"81a2be\"",
+        "\"b294bb\"",
+        "\"a3685a\"",
+    ];
+
+    #[test]
+    fn a_scheme_is_read_with_its_name_and_colors() {
+        let file = Base16Scheme::from_yaml_str(&scheme_text(QUOTED)).unwrap();
+        assert_eq!(file.metadata.name.as_deref(), Some("Test Scheme"));
+        assert_eq!(file.metadata.author.as_deref(), Some("Somebody"));
+        assert_eq!(file.colors.background, Some(color("1d1f21")));
+        assert_eq!(file.colors.foreground, Some(color("c5c8c6")));
+        assert_eq!(file.colors.ansi.unwrap()[1], color("cc6666"));
+    }
+
+    /// Hex that looks like a number is still text: it must not lose its
+    /// leading zeros or become a float.
+    #[test]
+    fn unquoted_hex_that_looks_like_a_number_stays_text() {
+        let mut bases = QUOTED;
+        bases[0] = "000000";
+        bases[1] = "123456";
+        bases[2] = "1e3456";
+        bases[3] = "0a0b0c";
+        let file = Base16Scheme::from_yaml_str(&scheme_text(bases)).unwrap();
+        assert_eq!(file.colors.background, Some(color("000000")));
+        let ansi = file.colors.ansi.unwrap();
+        assert_eq!(ansi[0], color("000000"));
+        assert_eq!(file.colors.brights.unwrap()[0], color("0a0b0c"));
+        assert_eq!(file.colors.indexed[&18], color("123456"));
+        assert_eq!(file.colors.indexed[&19], color("1e3456"));
+    }
+
+    #[test]
+    fn a_scheme_that_is_not_one_is_an_error() {
+        assert!(Base16Scheme::from_yaml_str("").is_err());
+        assert!(Base16Scheme::from_yaml_str("- not\n- a mapping\n").is_err());
+        assert!(Base16Scheme::from_yaml_str("scheme: x\nauthor: y\n").is_err());
+        // A colour that is not a colour.
+        let mut bases = QUOTED;
+        bases[4] = "\"not-a-color\"";
+        assert!(Base16Scheme::from_yaml_str(&scheme_text(bases)).is_err());
     }
 }
