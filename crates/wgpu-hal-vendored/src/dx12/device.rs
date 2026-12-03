@@ -48,12 +48,12 @@ impl super::Device {
         library: &Arc<D3D12Lib>,
         dxc_container: Option<Arc<shader_compilation::DxcContainer>>,
     ) -> Result<Self, crate::DeviceError> {
-        if private_caps
+        // Held by the device; dropped here, and so unregistered, if anything
+        // below fails before the device exists.
+        let exception_handler = private_caps
             .instance_flags
             .contains(wgt::InstanceFlags::VALIDATION)
-        {
-            auxil::dxgi::exception::register_exception_handler();
-        }
+            .then(auxil::dxgi::exception::ExceptionHandlerGuard::register);
 
         let mem_allocator = Arc::new(suballocation::create_allocator(&raw, memory_hints)?);
 
@@ -202,6 +202,7 @@ impl super::Device {
             mem_allocator,
             dxc_container,
             counters: Default::default(),
+            _exception_handler: exception_handler,
         })
     }
 

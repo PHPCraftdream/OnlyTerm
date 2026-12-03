@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     cell::Cell,
     string::{String, ToString as _},
 };
@@ -7,28 +6,74 @@ use std::{
 use parking_lot::Mutex;
 use windows::Win32::{Foundation, System::Diagnostics::Debug};
 
+/// The one exception handler of the process: how many devices want it, and the
+/// handle that `AddVectoredExceptionHandler` returned. That handle, not the
+/// function, is what `RemoveVectoredExceptionHandler` takes.
+struct HandlerState {
+    users: usize,
+    // A pointer as a number, so that the state is `Send`.
+    handle: Option<usize>,
+}
+
 // This is a mutex as opposed to an atomic as we need to completely
 // lock everyone out until we have registered or unregistered the
 // exception handler, otherwise really nasty races could happen.
 //
-// By routing all the registration through these functions we can guarantee
-// there is either 1 or 0 exception handlers registered, not multiple.
-static EXCEPTION_HANDLER_COUNT: Mutex<usize> = Mutex::new(0);
+// By routing all the registration through `ExceptionHandlerGuard` we can
+// guarantee there is either 1 or 0 exception handlers registered, not multiple.
+static EXCEPTION_HANDLER: Mutex<HandlerState> = Mutex::new(HandlerState {
+    users: 0,
+    handle: None,
+});
 
-pub fn register_exception_handler() {
-    let mut count_guard = EXCEPTION_HANDLER_COUNT.lock();
-    if *count_guard == 0 {
-        unsafe { Debug::AddVectoredExceptionHandler(0, Some(output_debug_string_handler)) };
+/// While it lives, the process has the handler that logs the messages of the
+/// D3D12 debug layer. It is released when dropped, so every way out of the
+/// creation of a device -- an error included -- takes the registration back.
+#[must_use = "the handler is unregistered when the guard is dropped"]
+pub struct ExceptionHandlerGuard(());
+
+impl ExceptionHandlerGuard {
+    pub fn register() -> Self {
+        let mut state = EXCEPTION_HANDLER.lock();
+        // Not `users == 0`: a registration that failed is tried again.
+        if state.handle.is_none() {
+            // SAFETY: `output_debug_string_handler` has the signature of a
+            // vectored exception handler and lives for the whole process.
+            let handle =
+                unsafe { Debug::AddVectoredExceptionHandler(0, Some(output_debug_string_handler)) };
+            if handle.is_null() {
+                log::warn!("AddVectoredExceptionHandler failed; D3D12 debug messages are not logged");
+            } else {
+                state.handle = Some(handle as usize);
+            }
+        }
+        state.users += 1;
+        Self(())
     }
-    *count_guard += 1;
 }
 
-pub fn unregister_exception_handler() {
-    let mut count_guard = EXCEPTION_HANDLER_COUNT.lock();
-    if *count_guard == 1 {
-        unsafe { Debug::RemoveVectoredExceptionHandler(output_debug_string_handler as *mut _) };
+impl Drop for ExceptionHandlerGuard {
+    fn drop(&mut self) {
+        let mut state = EXCEPTION_HANDLER.lock();
+        state.users = state.users.saturating_sub(1);
+        if state.users == 0 {
+            if let Some(handle) = state.handle.take() {
+                // SAFETY: `handle` is what `AddVectoredExceptionHandler`
+                // returned, and it has not been removed yet.
+                let removed = unsafe { Debug::RemoveVectoredExceptionHandler(handle as *const _) };
+                if removed == 0 {
+                    log::warn!("RemoveVectoredExceptionHandler failed; the handler stays registered");
+                }
+            }
+        }
     }
-    *count_guard -= 1;
+}
+
+/// The handle of the registered handler, and how many guards hold it.
+#[cfg(test)]
+fn handler_state() -> (Option<usize>, usize) {
+    let state = EXCEPTION_HANDLER.lock();
+    (state.handle, state.users)
 }
 
 thread_local! {
@@ -169,6 +214,71 @@ const MESSAGE_PREFIXES: &[(&str, log::Level)] = &[
     ("MESSAGE", log::Level::Debug),
 ];
 
+/// The longest message, in characters, that the handler reads from the record.
+const MAX_DEBUG_MESSAGE_LEN: usize = 64 * 1024;
+
+/// The text that `OutputDebugString` puts in an exception record.
+///
+/// `DBG_PRINTEXCEPTION_C` (ANSI) and `DBG_PRINTEXCEPTION_WIDE_C` carry two
+/// parameters: the length of the text in characters, the terminating NUL
+/// included, and a pointer to the text. The text is **behind that pointer**;
+/// the parameter array itself is not the text.
+///
+/// # Safety
+///
+/// `pointer` must be null or address `length` readable characters (`u8`, or
+/// `u16` when `wide`), as the record of those two exception codes guarantees.
+unsafe fn read_debug_message(wide: bool, length: usize, pointer: usize) -> Option<String> {
+    if pointer == 0 || length == 0 || length > MAX_DEBUG_MESSAGE_LEN {
+        return None;
+    }
+    if wide {
+        if pointer % core::mem::align_of::<u16>() != 0 {
+            return None;
+        }
+        // SAFETY: the caller guarantees `length` readable `u16`s at `pointer`.
+        let units = unsafe { core::slice::from_raw_parts(pointer as *const u16, length) };
+        let units = units.split(|&unit| unit == 0).next().unwrap_or(units);
+        Some(String::from_utf16_lossy(units))
+    } else {
+        // SAFETY: the caller guarantees `length` readable bytes at `pointer`.
+        let bytes = unsafe { core::slice::from_raw_parts(pointer as *const u8, length) };
+        let bytes = bytes.split(|&byte| byte == 0).next().unwrap_or(bytes);
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// The level and the text of a debug layer message, or `None` for what is not
+/// worth a log line: text that is not from D3D12, and the spam.
+fn classify_debug_message(message: &str) -> Option<(log::Level, &str)> {
+    let message = message
+        .strip_prefix("D3D12 ")?
+        .trim_end_matches("\n\0")
+        .trim_end_matches("[ STATE_CREATION WARNING #0: UNKNOWN]");
+
+    let (message, level) = match MESSAGE_PREFIXES
+        .iter()
+        .find(|&&(prefix, _)| message.starts_with(prefix))
+    {
+        // Past the prefix and the ": " after it.
+        Some(&(prefix, level)) => (message.get(prefix.len() + 2..)?, level),
+        None => (message, log::Level::Debug),
+    };
+
+    if level == log::Level::Warn && message.contains("#82") {
+        // This is are useless spammy warnings (#820, #821):
+        // "The application did not pass any clear value to resource creation"
+        return None;
+    }
+
+    if level == log::Level::Warn && message.contains("DRAW_EMPTY_SCISSOR_RECTANGLE") {
+        // This is normal, WebGPU allows passing empty scissor rectangles.
+        return None;
+    }
+
+    Some((level, message))
+}
+
 unsafe extern "system" fn output_debug_string_handler(
     exception_info: *mut Debug::EXCEPTION_POINTERS,
 ) -> i32 {
@@ -178,44 +288,30 @@ unsafe extern "system" fn output_debug_string_handler(
         log_if_fault_in_risky_driver_call(record);
         return Debug::EXCEPTION_CONTINUE_SEARCH;
     }
-    let message = match record.ExceptionCode {
-        Foundation::DBG_PRINTEXCEPTION_C => {
-            String::from_utf8_lossy(bytemuck::cast_slice(&record.ExceptionInformation))
-        }
-        Foundation::DBG_PRINTEXCEPTION_WIDE_C => Cow::Owned(String::from_utf16_lossy(
-            bytemuck::cast_slice(&record.ExceptionInformation),
-        )),
+    let wide = match record.ExceptionCode {
+        Foundation::DBG_PRINTEXCEPTION_C => false,
+        Foundation::DBG_PRINTEXCEPTION_WIDE_C => true,
         _ => {
             log_if_fault_in_risky_driver_call(record);
             return Debug::EXCEPTION_CONTINUE_SEARCH;
         }
     };
 
-    let message = match message.strip_prefix("D3D12 ") {
-        Some(msg) => msg
-            .trim_end_matches("\n\0")
-            .trim_end_matches("[ STATE_CREATION WARNING #0: UNKNOWN]"),
-        None => return Debug::EXCEPTION_CONTINUE_SEARCH,
+    // SAFETY: for these two codes the two parameters are the length and the
+    // pointer of the text (see `read_debug_message`).
+    let Some(message) = (unsafe {
+        read_debug_message(
+            wide,
+            record.ExceptionInformation[0],
+            record.ExceptionInformation[1],
+        )
+    }) else {
+        return Debug::EXCEPTION_CONTINUE_SEARCH;
     };
 
-    let (message, level) = match MESSAGE_PREFIXES
-        .iter()
-        .find(|&&(prefix, _)| message.starts_with(prefix))
-    {
-        Some(&(prefix, level)) => (&message[prefix.len() + 2..], level),
-        None => (message, log::Level::Debug),
+    let Some((level, message)) = classify_debug_message(&message) else {
+        return Debug::EXCEPTION_CONTINUE_SEARCH;
     };
-
-    if level == log::Level::Warn && message.contains("#82") {
-        // This is are useless spammy warnings (#820, #821):
-        // "The application did not pass any clear value to resource creation"
-        return Debug::EXCEPTION_CONTINUE_SEARCH;
-    }
-
-    if level == log::Level::Warn && message.contains("DRAW_EMPTY_SCISSOR_RECTANGLE") {
-        // This is normal, WebGPU allows passing empty scissor rectangles.
-        return Debug::EXCEPTION_CONTINUE_SEARCH;
-    }
 
     let _ = std::panic::catch_unwind(|| {
         log::log!(level, "{}", message);
@@ -292,6 +388,134 @@ mod tests {
             RISKY_DRIVER_CALL_DEPTH.with(Cell::get),
             0xC0000005u32 as i32
         ));
+    }
+
+    /// The text is behind the pointer of the record; reading the parameter
+    /// array as if it were the text gave noise, and every message was dropped.
+    #[test]
+    fn an_ansi_message_is_read_from_its_pointer() {
+        let text = b"D3D12 ERROR: something\n\0";
+        // SAFETY: `text` is `len` readable bytes.
+        let message = unsafe { read_debug_message(false, text.len(), text.as_ptr() as usize) };
+        assert_eq!(message.as_deref(), Some("D3D12 ERROR: something\n"));
+    }
+
+    #[test]
+    fn a_wide_message_is_read_from_its_pointer() {
+        let text: Vec<u16> = "D3D12 WARNING: ключ\0".encode_utf16().collect();
+        // SAFETY: `text` is `len` readable `u16`s.
+        let message = unsafe { read_debug_message(true, text.len(), text.as_ptr() as usize) };
+        assert_eq!(message.as_deref(), Some("D3D12 WARNING: ключ"));
+    }
+
+    /// What the record may carry that cannot be read: nothing, or a length that
+    /// no message has.
+    #[test]
+    fn an_unreadable_record_gives_no_message() {
+        let text = b"x\0";
+        // SAFETY: none of these reads touches memory.
+        unsafe {
+            assert_eq!(read_debug_message(false, 2, 0), None);
+            assert_eq!(read_debug_message(false, 0, text.as_ptr() as usize), None);
+            assert_eq!(
+                read_debug_message(false, MAX_DEBUG_MESSAGE_LEN + 1, text.as_ptr() as usize),
+                None
+            );
+            assert_eq!(read_debug_message(true, 2, 1), None, "misaligned");
+        }
+    }
+
+    /// Text after a NUL is not part of the message, whatever the length says.
+    #[test]
+    fn a_message_ends_at_its_first_nul() {
+        let text = b"D3D12 INFO: one\0two\0";
+        // SAFETY: `text` is `len` readable bytes.
+        let message = unsafe { read_debug_message(false, text.len(), text.as_ptr() as usize) };
+        assert_eq!(message.as_deref(), Some("D3D12 INFO: one"));
+    }
+
+    #[test]
+    fn the_level_and_the_text_of_a_message_are_split() {
+        use log::Level;
+        assert_eq!(
+            classify_debug_message("D3D12 ERROR: bad thing\n\0"),
+            Some((Level::Error, "bad thing"))
+        );
+        assert_eq!(
+            classify_debug_message("D3D12 CORRUPTION: heap"),
+            Some((Level::Error, "heap"))
+        );
+        assert_eq!(
+            classify_debug_message("D3D12 INFO: fine"),
+            Some((Level::Info, "fine"))
+        );
+        assert_eq!(
+            classify_debug_message("D3D12 something else"),
+            Some((Level::Debug, "something else"))
+        );
+    }
+
+    /// Text that is not from D3D12 is not ours, and the spam is not logged.
+    #[test]
+    fn what_is_not_worth_a_log_line_is_dropped() {
+        assert_eq!(classify_debug_message("DXGI ERROR: not ours"), None);
+        assert_eq!(classify_debug_message(""), None);
+        assert_eq!(
+            classify_debug_message("D3D12 WARNING: #820 no clear value"),
+            None
+        );
+        assert_eq!(
+            classify_debug_message("D3D12 WARNING: DRAW_EMPTY_SCISSOR_RECTANGLE"),
+            None
+        );
+        // A prefix with nothing after it used to panic on the slice.
+        assert_eq!(classify_debug_message("D3D12 ERROR"), None);
+    }
+
+    /// Serialises the tests that use the one handler of the process.
+    static HANDLER_TESTS: Mutex<()> = Mutex::new(());
+
+    /// The handler is removed by the handle that was returned for it. Removing
+    /// it by the address of the function, as this used to, fails and leaves it
+    /// registered for good.
+    #[test]
+    fn the_last_guard_removes_the_handler_by_its_handle() {
+        let _serial = HANDLER_TESTS.lock();
+        assert_eq!(handler_state(), (None, 0), "test isolation assumption");
+
+        let first = ExceptionHandlerGuard::register();
+        let (handle, users) = handler_state();
+        let handle = handle.expect("the handler is registered");
+        assert_eq!(users, 1);
+
+        // A second device shares the one registration.
+        let second = ExceptionHandlerGuard::register();
+        assert_eq!(handler_state(), (Some(handle), 2));
+
+        drop(first);
+        assert_eq!(handler_state(), (Some(handle), 1), "still needed");
+
+        drop(second);
+        assert_eq!(handler_state(), (None, 0));
+        // SAFETY: a stale handle is passed on purpose; the call only looks it up.
+        let removed_again = unsafe { Debug::RemoveVectoredExceptionHandler(handle as *const _) };
+        assert_eq!(removed_again, 0, "the handler was already removed");
+    }
+
+    /// A device that fails to be created drops its guard on the way out.
+    #[test]
+    fn a_failed_creation_takes_the_registration_back() {
+        let _serial = HANDLER_TESTS.lock();
+        assert_eq!(handler_state(), (None, 0), "test isolation assumption");
+
+        let creation = || -> Result<(), ()> {
+            let _guard = ExceptionHandlerGuard::register();
+            assert_eq!(handler_state().1, 1);
+            Err(())
+        };
+        assert_eq!(creation(), Err(()));
+
+        assert_eq!(handler_state(), (None, 0));
     }
 
     /// Guards against a future accidental edit of the magic constant: it's
