@@ -194,10 +194,6 @@ impl Failures {
         self.0.push((source.into(), error));
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// Nothing failed, or the failures are told. They are an error unless
     /// `allow_partial` says that a part of the sources is enough.
     pub fn finish(self, what: &str, allow_partial: bool) -> anyhow::Result<()> {
@@ -413,10 +409,8 @@ mod tests {
     #[test]
     fn failures_are_told_together_or_allowed() {
         let mut failures = Failures::default();
-        assert!(failures.is_empty());
         failures.push("https://github.com/a/b", anyhow::anyhow!("404"));
         failures.push("https://github.com/c/d", anyhow::anyhow!("timed out"));
-        assert!(!failures.is_empty());
 
         let err = failures.finish("sync base16", false).unwrap_err();
         let text = format!("{err}");
