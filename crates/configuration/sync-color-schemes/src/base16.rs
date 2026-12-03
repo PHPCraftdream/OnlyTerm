@@ -1,7 +1,7 @@
 use super::*;
 use serde::Deserialize;
+use std::io::Write;
 use std::sync::Arc;
-use tar::Archive;
 use tempfile::NamedTempFile;
 use tokio::sync::Semaphore;
 
@@ -43,79 +43,92 @@ struct Base16Scheme {
     pub base0F: String,
 }
 
-async fn extract_scheme_yamls(url: &str, tar_data: &[u8]) -> anyhow::Result<Vec<Scheme>> {
-    let decoder = libflate::gzip::Decoder::new(tar_data)?;
-    let mut tar = Archive::new(decoder);
+/// The schemes in the yaml files of a gzipped tarball. A file that is not a
+/// scheme is skipped; a tarball that cannot be read is an error.
+fn extract_scheme_yamls(url: &str, tar_data: &[u8]) -> anyhow::Result<Vec<Scheme>> {
     let mut schemes = vec![];
 
-    for entry in tar.entries()? {
-        let mut entry = entry?;
+    limits::for_each_file(tar_data, &["yaml", "yml"], |_path, data| {
+        let mut dest_file = NamedTempFile::new()?;
+        dest_file.write_all(&data)?;
+        dest_file.flush()?;
 
-        if entry
-            .path()?
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s == "yaml" || s == "yml")
-            .unwrap_or(false)
+        if let Ok(mut scheme) =
+            onlyterm_color_funcs::schemes::base16::Base16Scheme::load_file(dest_file.path())
         {
-            let dest_file = NamedTempFile::new()?;
-            entry.unpack(dest_file.path())?;
+            let Some(name) = scheme.metadata.name.clone() else {
+                return Ok(());
+            };
+            let name = format!("{name} (base16)");
+            scheme.metadata.name = Some(name.clone());
+            scheme.metadata.origin_url = Some(url.to_string());
+            apply_nightly_version(&mut scheme.metadata);
 
-            if let Ok(mut scheme) =
-                onlyterm_color_funcs::schemes::base16::Base16Scheme::load_file(dest_file.path())
-            {
-                let name = format!("{} (base16)", scheme.metadata.name.unwrap());
-                scheme.metadata.name = Some(name.clone());
-                scheme.metadata.origin_url = Some(url.to_string());
-                apply_nightly_version(&mut scheme.metadata);
-
-                schemes.push(Scheme {
-                    name,
-                    file_name: None,
-                    data: scheme,
-                });
-            }
+            schemes.push(Scheme {
+                name,
+                file_name: None,
+                data: scheme,
+            });
         }
-    }
+        Ok(())
+    })?;
 
     Ok(schemes)
 }
 
-pub async fn sync() -> anyhow::Result<Vec<Scheme>> {
-    let repos = fetch_base16_list().await?;
-    let mut futures = vec![];
-    let semaphore = Arc::new(Semaphore::new(10));
-    for repo in repos {
-        let repo = repo.clone();
-        let permit = semaphore.clone().acquire_owned().await.unwrap();
-        futures.push(tokio::spawn(async move {
-            let topic = CACHE
-                .topic("default-branch")
-                .context("creating main branch topic")?;
+/// The unpacking is blocking work: off the threads of the runtime.
+async fn extract_off_runtime(url: &str, tar_data: Vec<u8>) -> anyhow::Result<Vec<Scheme>> {
+    let url = url.to_string();
+    tokio::task::spawn_blocking(move || extract_scheme_yamls(&url, &tar_data)).await?
+}
 
-            if let Ok(Some(hit)) = topic.get(&repo) {
-                let branch = String::from_utf8_lossy(&hit.data).to_string();
-                let tb = fetch_repo_tarball(&repo, &branch).await?;
-                return extract_scheme_yamls(&repo, &tb).await;
-            }
+async fn sync_repo(repo: &str) -> anyhow::Result<Vec<Scheme>> {
+    let topic = CACHE
+        .topic("default-branch")
+        .context("creating main branch topic")?;
 
-            for branch in ["main", "master"] {
-                if let Ok(tb) = fetch_repo_tarball(&repo, branch).await {
-                    topic.set(&repo, branch.as_bytes(), Duration::from_secs(86400))?;
-                    return extract_scheme_yamls(&repo, &tb).await;
-                }
-            }
-            drop(permit);
-            anyhow::bail!("couldn't figure out branch for {repo}");
-        }));
+    if let Ok(Some(hit)) = topic.get(repo) {
+        let branch = String::from_utf8_lossy(&hit.data).to_string();
+        let tb = fetch_repo_tarball(repo, &branch).await?;
+        return extract_off_runtime(repo, tb).await;
     }
 
-    let mut schemes = vec![];
-    for item in futures::future::join_all(futures).await {
-        if let Ok(Ok(mut items)) = item {
-            schemes.append(&mut items);
+    for branch in ["main", "master"] {
+        if let Ok(tb) = fetch_repo_tarball(repo, branch).await {
+            topic.set(repo, branch.as_bytes(), Duration::from_secs(86400))?;
+            return extract_off_runtime(repo, tb).await;
         }
     }
+    anyhow::bail!("couldn't figure out branch for {repo}");
+}
+
+pub async fn sync() -> anyhow::Result<Vec<Scheme>> {
+    let repos = fetch_base16_list().await?;
+    let mut tasks = vec![];
+    let semaphore = Arc::new(Semaphore::new(10));
+    for repo in repos {
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let task_repo = repo.clone();
+        tasks.push((
+            repo,
+            tokio::spawn(async move {
+                let _permit = permit;
+                sync_repo(&task_repo).await
+            }),
+        ));
+    }
+
+    // A source that fails is told, with the others, before anything is written.
+    let mut schemes = vec![];
+    let mut failures = limits::Failures::default();
+    for (repo, task) in tasks {
+        match task.await {
+            Ok(Ok(mut items)) => schemes.append(&mut items),
+            Ok(Err(err)) => failures.push(repo, err),
+            Err(err) => failures.push(repo, err.into()),
+        }
+    }
+    failures.finish("sync base16", limits::allow_partial())?;
 
     Ok(schemes)
 }

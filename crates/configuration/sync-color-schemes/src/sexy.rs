@@ -1,5 +1,5 @@
 use super::*;
-use tar::Archive;
+use std::io::Write;
 use tempfile::NamedTempFile;
 
 fn load_sexy_file<P: AsRef<Path> + std::fmt::Debug>(path: P) -> anyhow::Result<Scheme> {
@@ -23,22 +23,20 @@ pub async fn sync_sexy() -> anyhow::Result<Vec<Scheme>> {
     let tar_data =
         fetch_url("https://github.com/stayradiated/terminal.sexy/tarball/master").await?;
 
-    let decoder = libflate::gzip::Decoder::new(tar_data.as_slice())?;
-    let mut tar = Archive::new(decoder);
-
-    let mut schemes = vec![];
-
-    for entry in tar.entries()? {
-        let mut entry = entry?;
-        if entry.path()?.extension() == Some(std::ffi::OsStr::new("json")) {
-            let dest_file = NamedTempFile::new()?;
-            entry.unpack(dest_file.path())?;
+    // The unpacking is blocking work: off the threads of the runtime.
+    tokio::task::spawn_blocking(move || {
+        let mut schemes = vec![];
+        limits::for_each_file(&tar_data, &["json"], |_path, data| {
+            let mut dest_file = NamedTempFile::new()?;
+            dest_file.write_all(&data)?;
+            dest_file.flush()?;
 
             if let Ok(scheme) = load_sexy_file(dest_file.path()) {
                 schemes.push(scheme);
             }
-        }
-    }
-
-    Ok(schemes)
+            Ok(())
+        })?;
+        anyhow::Ok(schemes)
+    })
+    .await?
 }
