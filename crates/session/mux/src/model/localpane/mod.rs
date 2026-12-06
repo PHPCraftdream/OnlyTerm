@@ -581,6 +581,18 @@ impl LocalPane {
         self.with_conpty(|conpty| conpty.child_process_names())
     }
 
+    /// Whether closing the pane ends every process it started, not only its shell.
+    #[cfg(windows)]
+    pub fn kill_tree_on_close(&self) -> anyhow::Result<bool> {
+        self.with_conpty(|conpty| conpty.kill_tree_on_close())
+    }
+
+    /// Chooses what closing the pane does to the processes it started.
+    #[cfg(windows)]
+    pub fn set_kill_tree_on_close(&self, kill: bool) -> anyhow::Result<()> {
+        self.with_conpty(|conpty| conpty.set_kill_tree_on_close(kill))
+    }
+
     #[cfg(windows)]
     pub fn terminate_processes(
         &self,

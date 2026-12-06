@@ -52,6 +52,11 @@ pub struct StartupTab {
     /// `StartupLayout::admin`. Each elevated tab raises its own UAC prompt,
     /// which the user has to accept before the next tab is spawned.
     pub admin: Option<bool>,
+
+    /// Whether closing this tab ends every process it started, overriding
+    /// `StartupLayout::close_kills_tree`. Off: closing ends the tab's shell
+    /// and leaves what the user started running.
+    pub close_kills_tree: Option<bool>,
 }
 
 /// The document shape parsed from a `--start-conf <file>.ktav` file: a set
@@ -95,6 +100,10 @@ pub struct StartupLayout {
     /// each elevated tab raises its own UAC prompt.
     pub admin: Option<bool>,
 
+    /// Whether closing a tab ends every process it started, for tabs that
+    /// don't say otherwise. Off by default: closing ends the shell only.
+    pub close_kills_tree: Option<bool>,
+
     /// The tabs to open, in order. Must be non-empty.
     #[dynamic(default)]
     pub tabs: Vec<StartupTab>,
@@ -107,6 +116,7 @@ pub struct ResolvedTabOptions {
     pub shell: Option<Shell>,
     pub priority: ProcessPriority,
     pub admin: bool,
+    pub close_kills_tree: bool,
 }
 
 impl StartupLayout {
@@ -119,6 +129,10 @@ impl StartupLayout {
                 .or(self.priority)
                 .unwrap_or(ProcessPriority::Normal),
             admin: tab.admin.or(self.admin).unwrap_or(false),
+            close_kills_tree: tab
+                .close_kills_tree
+                .or(self.close_kills_tree)
+                .unwrap_or(false),
         }
     }
 
@@ -560,6 +574,33 @@ tabs: [
         assert_eq!(options.shell, None);
         assert_eq!(options.priority, ProcessPriority::Normal);
         assert!(!options.admin);
+        assert!(!options.close_kills_tree);
+    }
+
+    #[test]
+    fn closing_a_tab_ends_only_its_shell_unless_the_layout_says_otherwise() {
+        let layout = load_doc(
+            "tab-options-kill-tree",
+            r#"
+close_kills_tree: true
+
+tabs: [
+    { title: inherits }
+    { title: opts-out, close_kills_tree: false }
+]
+"#,
+        )
+        .expect("layout should parse");
+        assert!(layout.tab_options(&layout.tabs[0]).close_kills_tree);
+        assert!(!layout.tab_options(&layout.tabs[1]).close_kills_tree);
+
+        let layout = load_doc(
+            "tab-options-kill-tree-tab",
+            "tabs: [ { title: a }, { title: b, close_kills_tree: true } ]\n",
+        )
+        .expect("layout should parse");
+        assert!(!layout.tab_options(&layout.tabs[0]).close_kills_tree);
+        assert!(layout.tab_options(&layout.tabs[1]).close_kills_tree);
     }
 
     #[test]

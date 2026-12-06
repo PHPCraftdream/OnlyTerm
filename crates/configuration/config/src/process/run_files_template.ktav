@@ -45,6 +45,11 @@
 ## own UAC prompt, accepted before the next tab opens.
 ## admin: false
 
+## Whether closing a tab ends every process it started: true or false (the
+## default). Off, closing a tab ends its shell and leaves what you started
+## running. F4 switches it for the open tab.
+## close_kills_tree: false
+
 ## The tabs to open, in order, in one new window; at least one is required.
 ## The first tab is active once all are open.
 tabs: [
@@ -65,11 +70,12 @@ tabs: [
         ##     git status
         ## ]
 
-        ## Shell, priority and elevation of this tab; override the top-level
-        ## shell, priority and admin.
+        ## Shell, priority, elevation and what closing does of this tab;
+        ## override the top-level shell, priority, admin and close_kills_tree.
         ## shell: cmd
         ## priority: below_normal
         ## admin: false
+        ## close_kills_tree: false
     }
 
     ## A second tab, one folder up.

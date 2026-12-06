@@ -212,6 +212,13 @@ async fn spawn_startup_layout(
                     idx + 1
                 );
             }
+            if options.close_kills_tree {
+                log::warn!(
+                    "--start-conf: tab {} is `admin: true`, so `close_kills_tree` \
+                     does not apply to it",
+                    idx + 1
+                );
+            }
             let argv = shell_argv.unwrap_or_else(|| {
                 config
                     .default_prog
@@ -320,6 +327,13 @@ async fn spawn_startup_non_elevated_tab(
     let cwd = tab_conf.root_dir.as_ref().or(layout.root_dir.as_ref());
     let shell_argv = options.shell.map(|shell| shell.argv());
     let tab = if config.per_tab_process_isolation {
+        if options.close_kills_tree {
+            log::warn!(
+                "--start-conf: tab {} sets `close_kills_tree`, which does not apply \
+                 to tabs hosted in their own process (`per_tab_process_isolation`)",
+                idx + 1
+            );
+        }
         let spawn = onlyterm_config::keyassignment::SpawnCommand {
             args: shell_argv.clone(),
             cwd: cwd.map(|c| c.to_path_buf()),
@@ -364,7 +378,10 @@ async fn spawn_startup_non_elevated_tab(
             builder.env(k, v);
         }
         #[cfg(windows)]
-        builder.set_priority_class(options.priority.to_win32_flag());
+        {
+            builder.set_priority_class(options.priority.to_win32_flag());
+            builder.set_kill_tree_on_close(options.close_kills_tree);
+        }
         Some(
             domain
                 .spawn(size, Some(builder), None, window_id)

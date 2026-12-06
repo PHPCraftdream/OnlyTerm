@@ -133,6 +133,30 @@ impl ConPtyMasterPty {
         )
     }
 
+    /// Whether closing this pane ends every process it started, not only its shell.
+    pub fn kill_tree_on_close(&self) -> anyhow::Result<bool> {
+        let state = self.child_state()?;
+        let state = state.lock().unwrap();
+        Ok(state.kill_on_close)
+    }
+
+    /// Chooses, for this pane as it is now, whether closing it ends every
+    /// process it started or only its shell.
+    pub fn set_kill_tree_on_close(&self, kill: bool) -> anyhow::Result<()> {
+        let state = self.child_state()?;
+        let mut state = state.lock().unwrap();
+        state.set_kill_on_close(kill)
+    }
+
+    fn child_state(&self) -> anyhow::Result<Arc<Mutex<super::JobState>>> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .child_job
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| anyhow::anyhow!("The pane process has already exited"))
+    }
+
     /// Ends the selected processes and their descendants; returns the count.
     pub fn terminate_processes(&self, selected: &[ProcessIdentity]) -> anyhow::Result<usize> {
         anyhow::ensure!(!selected.is_empty(), "No processes selected");
