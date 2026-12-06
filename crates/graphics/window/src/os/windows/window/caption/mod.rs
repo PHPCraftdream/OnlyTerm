@@ -9,7 +9,8 @@ use std::rc::Rc;
 use winapi::shared::minwindef::*;
 use winapi::shared::windef::*;
 use winapi::um::dwmapi::{
-    DwmDefWindowProc, DwmGetWindowAttribute, DwmIsCompositionEnabled, DWMWA_CAPTION_BUTTON_BOUNDS,
+    DwmDefWindowProc, DwmGetWindowAttribute, DwmIsCompositionEnabled, DwmSetWindowAttribute,
+    DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_NCRENDERING_POLICY,
 };
 use winapi::um::libloaderapi::GetModuleHandleW;
 use winapi::um::winuser::*;
@@ -95,6 +96,29 @@ unsafe fn top_clip(hwnd: HWND) -> Option<Option<(i32, i32, i32)>> {
     }
 }
 
+/// A window with a region gets the classic frame (small boxed buttons, a light
+/// blue caption) unless DWM is told to keep drawing its own. DWM does not let
+/// the policy be read back, so only whether it was accepted is known.
+///
+/// # Safety
+/// hwnd must be a live same-thread top-level HWND.
+unsafe fn set_frame_policy(hwnd: HWND, clipped: bool) -> bool {
+    let policy: DWORD = layout::frame_policy(clipped);
+    // SAFETY: a DWORD attribute value that outlives the call.
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &policy as *const DWORD as *const _,
+            std::mem::size_of::<DWORD>() as u32,
+        )
+    };
+    if hr < 0 {
+        log::warn!("Could not set the caption frame policy: 0x{hr:08x}");
+    }
+    hr >= 0
+}
+
 /// Returns whether the window now has exactly the requested region.
 ///
 /// # Safety
@@ -114,6 +138,9 @@ unsafe fn apply_top_clip(hwnd: HWND, clip: Option<(i32, i32, i32)>) -> bool {
             None => null_mut(),
         };
         if SetWindowRgn(hwnd, region, TRUE) != 0 {
+            // Not part of the result: the region is in place either way, and
+            // failing here would only apply it again on every sync.
+            set_frame_policy(hwnd, clip.is_some());
             return true;
         }
         if !region.is_null() {
