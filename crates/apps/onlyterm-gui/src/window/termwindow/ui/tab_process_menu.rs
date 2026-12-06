@@ -19,6 +19,7 @@ use window::WindowOps;
 pub enum ProcessMenuAction {
     OpenDetach,
     OpenEnd,
+    ToggleKillTree,
     ToggleAll,
     Toggle(usize),
     Cancel,
@@ -351,6 +352,24 @@ impl ProcessList {
     }
 }
 
+/// Entries on the first page: detach, end, and the switch for what closing does.
+const ROOT_ENTRIES: usize = 3;
+
+/// The entry that Up/Down moves to from `current`, wrapping around.
+fn root_focus_step(current: usize, down: bool) -> usize {
+    if down {
+        (current + 1) % ROOT_ENTRIES
+    } else {
+        (current + ROOT_ENTRIES - 1) % ROOT_ENTRIES
+    }
+}
+
+/// The switch shows "on" only when closing ends the whole tree in every pane
+/// of the tab; turning it on or off then sets all of them alike.
+fn kill_tree_shown(panes: &[bool]) -> bool {
+    !panes.is_empty() && panes.iter().all(|&kill| kill)
+}
+
 enum MenuPage {
     Actions,
     Processes(ProcessList),
@@ -359,8 +378,13 @@ enum MenuPage {
 pub(crate) struct TabProcessMenu {
     tab_id: TabId,
     page: RefCell<MenuPage>,
-    /// Highlighted entry of the root page: 0 detaches, 1 ends.
+    /// Highlighted entry of the root page: 0 detaches, 1 ends, 2 switches
+    /// what closing the tab does to its processes.
     root_focus: Cell<usize>,
+    /// What the switch shows; see `kill_tree_shown`.
+    kill_tree: Cell<bool>,
+    /// Why the switch could not be read or changed, shown under the entries.
+    kill_tree_error: RefCell<Option<String>>,
     elements: RefCell<Option<Vec<ComputedElement>>>,
     pending: RefCell<Option<Arc<()>>>,
 }
@@ -368,13 +392,52 @@ pub(crate) struct TabProcessMenu {
 impl TabProcessMenu {
     pub(crate) fn new(term_window: &TermWindow) -> Option<Self> {
         let tab = Mux::get().get_active_tab_for_window(term_window.mux_window_id)?;
-        Some(Self {
+        let menu = Self {
             tab_id: tab.tab_id(),
             page: RefCell::new(MenuPage::Actions),
             root_focus: Cell::new(0),
+            kill_tree: Cell::new(false),
+            kill_tree_error: RefCell::new(None),
             elements: RefCell::new(None),
             pending: RefCell::new(None),
-        })
+        };
+        match menu.read_kill_tree() {
+            Ok(kill) => menu.kill_tree.set(kill),
+            Err(error) => *menu.kill_tree_error.borrow_mut() = Some(format!("{error:#}")),
+        }
+        Some(menu)
+    }
+
+    fn tab_panes(&self) -> anyhow::Result<Vec<Arc<dyn Pane>>> {
+        let tab = Mux::get()
+            .get_tab(self.tab_id)
+            .ok_or_else(|| anyhow::anyhow!("The tab has already closed"))?;
+        Ok(tab
+            .iter_panes_ignoring_zoom()
+            .into_iter()
+            .map(|positioned| positioned.pane)
+            .collect())
+    }
+
+    fn read_kill_tree(&self) -> anyhow::Result<bool> {
+        let mut states = vec![];
+        for pane in self.tab_panes()? {
+            let local = pane.downcast_ref::<LocalPane>().ok_or_else(|| {
+                anyhow::anyhow!("Closing can end the processes of local tabs only")
+            })?;
+            states.push(local.kill_tree_on_close()?);
+        }
+        Ok(kill_tree_shown(&states))
+    }
+
+    fn write_kill_tree(&self, kill: bool) -> anyhow::Result<()> {
+        for pane in self.tab_panes()? {
+            let local = pane.downcast_ref::<LocalPane>().ok_or_else(|| {
+                anyhow::anyhow!("Closing can end the processes of local tabs only")
+            })?;
+            local.set_kill_tree_on_close(kill)?;
+        }
+        Ok(())
     }
 
     fn process_rows(&self) -> anyhow::Result<Vec<ProcessRow>> {
@@ -426,6 +489,22 @@ impl TabProcessMenu {
                 };
                 self.page
                     .replace(MenuPage::Processes(ProcessList::new(rows, error, mode)));
+            }
+            ProcessMenuAction::ToggleKillTree => {
+                if self.pending.borrow().is_some() {
+                    return;
+                }
+                let wanted = !self.kill_tree.get();
+                match self.write_kill_tree(wanted) {
+                    Ok(()) => {
+                        self.kill_tree.set(wanted);
+                        self.kill_tree_error.borrow_mut().take();
+                    }
+                    Err(error) => {
+                        log::warn!("Cannot change what closing the tab does: {error:#}");
+                        *self.kill_tree_error.borrow_mut() = Some(format!("{error:#}"));
+                    }
+                }
             }
             ProcessMenuAction::ToggleAll => {
                 if self.pending.borrow().is_some() {
@@ -617,23 +696,34 @@ impl TabProcessMenu {
             MenuPage::Actions => {
                 let idle = self.pending.borrow().is_none();
                 let mut card = vec![style.text(&heading, "PROCESS ACTIONS".into(), false)];
-                for (position, &(label, action)) in [
-                    ("1. Detach child processes", ProcessMenuAction::OpenDetach),
-                    ("2. End processes", ProcessMenuAction::OpenEnd),
+                let switch = format!(
+                    "3. {} Closing the tab ends all its processes",
+                    checkbox(self.kill_tree.get())
+                );
+                for (position, (label, action)) in [
+                    (
+                        "1. Detach child processes".to_string(),
+                        ProcessMenuAction::OpenDetach,
+                    ),
+                    ("2. End processes".to_string(), ProcessMenuAction::OpenEnd),
+                    (switch, ProcessMenuAction::ToggleKillTree),
                 ]
-                .iter()
+                .into_iter()
                 .enumerate()
                 {
-                    let mut entry = row(label.into(), idle.then_some(action));
+                    let mut entry = row(label, idle.then_some(action));
                     if idle && self.root_focus.get() == position {
                         entry.colors = hover.clone();
                     }
                     card.push(entry);
                 }
                 rows.push(style.card(&font, card, inner_width));
+                if let Some(error) = self.kill_tree_error.borrow().as_ref() {
+                    rows.push(style.text(&font, error.clone(), true));
+                }
                 rows.push(style.text(
                     &font,
-                    "Up/Down, Enter or 1/2: open · Esc / F4: close".into(),
+                    "Up/Down, Enter or 1/2/3: open or switch · Esc / F4: close".into(),
                     true,
                 ));
             }
@@ -844,15 +934,21 @@ impl Modal for TabProcessMenu {
                     KeyCode::Char('2') | KeyCode::Numpad2 if root => {
                         self.perform_action(ProcessMenuAction::OpenEnd, term_window);
                     }
+                    KeyCode::Char('3') | KeyCode::Numpad3 if root => {
+                        self.perform_action(ProcessMenuAction::ToggleKillTree, term_window);
+                    }
                     KeyCode::UpArrow | KeyCode::DownArrow if root => {
-                        self.root_focus.set(1 - self.root_focus.get());
+                        self.root_focus.set(root_focus_step(
+                            self.root_focus.get(),
+                            key == KeyCode::DownArrow,
+                        ));
                         self.invalidate(term_window);
                     }
                     KeyCode::Char(' ') | KeyCode::Enter if root => {
-                        let action = if self.root_focus.get() == 0 {
-                            ProcessMenuAction::OpenDetach
-                        } else {
-                            ProcessMenuAction::OpenEnd
+                        let action = match self.root_focus.get() {
+                            0 => ProcessMenuAction::OpenDetach,
+                            1 => ProcessMenuAction::OpenEnd,
+                            _ => ProcessMenuAction::ToggleKillTree,
                         };
                         self.perform_action(action, term_window);
                     }
@@ -899,7 +995,10 @@ impl Modal for TabProcessMenu {
 
 #[cfg(test)]
 mod tests {
-    use super::{tree_branches, tree_layout, ProcessFocus as Focus, TreeNode};
+    use super::{
+        kill_tree_shown, root_focus_step, tree_branches, tree_layout, ProcessFocus as Focus,
+        TreeNode,
+    };
 
     fn node(scope: u64, pid: u32, parent_pid: u32, created: u64) -> TreeNode {
         TreeNode {
@@ -1030,5 +1129,23 @@ mod tests {
         assert_eq!(back, Focus::Back);
         assert_eq!(back.vertical(1, 0, false), Focus::Back);
         assert_eq!(cancel.vertical(-1, 0, false), Focus::All);
+    }
+
+    #[test]
+    fn the_root_page_focus_wraps_through_all_three_entries() {
+        assert_eq!(root_focus_step(0, true), 1);
+        assert_eq!(root_focus_step(1, true), 2);
+        assert_eq!(root_focus_step(2, true), 0);
+        assert_eq!(root_focus_step(0, false), 2);
+        assert_eq!(root_focus_step(2, false), 1);
+    }
+
+    #[test]
+    fn the_switch_is_on_only_when_every_pane_ends_its_tree() {
+        assert!(!kill_tree_shown(&[]));
+        assert!(!kill_tree_shown(&[false]));
+        assert!(kill_tree_shown(&[true]));
+        assert!(kill_tree_shown(&[true, true]));
+        assert!(!kill_tree_shown(&[true, false]));
     }
 }

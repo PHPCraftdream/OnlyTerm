@@ -36,11 +36,12 @@ const GRACEFUL_KILL_TIMEOUT_MS: DWORD = 5000;
 
 /// Handle to the Windows Job Object that a child (and any descendants it
 /// spawns) is assigned to, shared between a `WinChild` and any
-/// `WinChildKiller`s split out from it via `clone_killer()`. The job is
-/// configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so closing this
-/// handle force-kills every process still assigned to it. This lets us
-/// clean up grandchild processes that a direct `TerminateProcess` on the
-/// main process handle alone would not reach.
+/// `WinChildKiller`s split out from it via `clone_killer()`. While
+/// `kill_on_close` is set the job carries `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
+/// so closing this handle force-kills every process still assigned to it,
+/// grandchildren that a direct `TerminateProcess` on the main process handle
+/// would not reach. It is off by default: closing a pane ends the shell and
+/// leaves what the user started running.
 ///
 /// This is shared (`Arc<Mutex<..>>>`) rather than owned outright by
 /// `WinChild` because the actual kill in normal pane-close operation goes
@@ -52,14 +53,28 @@ const GRACEFUL_KILL_TIMEOUT_MS: DWORD = 5000;
 struct JobState {
     handle: Option<OwnedHandle>,
     preserve_root: bool,
+    /// What the job does with its processes when `handle` closes.
+    kill_on_close: bool,
 }
 
 impl JobState {
-    fn new(handle: Option<OwnedHandle>) -> Self {
+    fn new(handle: Option<OwnedHandle>, kill_on_close: bool) -> Self {
         Self {
             handle,
             preserve_root: false,
+            kill_on_close,
         }
+    }
+
+    /// Changes what closing the job does to the processes in it, now.
+    fn set_kill_on_close(&mut self, kill: bool) -> anyhow::Result<()> {
+        let job = self
+            .handle
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("The pane is closing"))?;
+        pseudocon::set_kill_on_close(job.as_raw_handle() as _, kill)?;
+        self.kill_on_close = kill;
+        Ok(())
     }
 
     fn take(&mut self) -> Option<OwnedHandle> {
@@ -139,14 +154,10 @@ impl WinChild {
 }
 
 /// Give the child up to `GRACEFUL_KILL_TIMEOUT_MS` to exit on its own, then
-/// forcefully terminate it and close the Job Object handle (if we have one)
-/// to force-kill any surviving descendant processes via
-/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-///
-/// Even if the process exits on its own within the timeout, we still close
-/// the job handle afterwards: the user wants ALL descendant processes
-/// gone, not just the direct child, and any grandchildren that are still
-/// alive in the job at that point are cleaned up as a result.
+/// forcefully terminate it and close the Job Object handle (if we have one).
+/// When the job is set to kill on close (see `JobState`), closing it also
+/// force-kills any surviving descendant processes, whether or not the child
+/// exited on its own within the timeout; otherwise they are left running.
 ///
 /// This runs on a background thread (spawned by `do_kill`/`WinChildKiller::kill`)
 /// so blocking here for up to 5 seconds does not stall the GUI/mux thread.
@@ -334,7 +345,7 @@ mod waiter_tests {
         let proc = unsafe { OwnedHandle::from_raw_handle(child.into_raw_handle()) };
         WinChild {
             proc: Mutex::new(proc),
-            job: Arc::new(Mutex::new(JobState::new(None))),
+            job: Arc::new(Mutex::new(JobState::new(None, false))),
             exit_waiter: None,
         }
     }

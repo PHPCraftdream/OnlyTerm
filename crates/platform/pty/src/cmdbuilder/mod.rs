@@ -22,6 +22,8 @@ pub struct CommandBuilder {
     controlling_tty: bool,
     #[cfg(windows)]
     priority_class: u32,
+    #[cfg(windows)]
+    kill_tree_on_close: bool,
 }
 
 impl CommandBuilder {
@@ -35,6 +37,8 @@ impl CommandBuilder {
             controlling_tty: true,
             #[cfg(windows)]
             priority_class: winapi::um::winbase::NORMAL_PRIORITY_CLASS,
+            #[cfg(windows)]
+            kill_tree_on_close: false,
         }
     }
 
@@ -47,6 +51,8 @@ impl CommandBuilder {
             controlling_tty: true,
             #[cfg(windows)]
             priority_class: winapi::um::winbase::NORMAL_PRIORITY_CLASS,
+            #[cfg(windows)]
+            kill_tree_on_close: false,
         }
     }
 
@@ -70,6 +76,8 @@ impl CommandBuilder {
             controlling_tty: true,
             #[cfg(windows)]
             priority_class: winapi::um::winbase::NORMAL_PRIORITY_CLASS,
+            #[cfg(windows)]
+            kill_tree_on_close: false,
         }
     }
 
@@ -241,5 +249,16 @@ impl CommandBuilder {
     /// Get the Windows process priority class for the spawned process.
     pub fn priority_class(&self) -> u32 {
         self.priority_class
+    }
+
+    /// Whether closing the pane ends every process of the spawned tree. Off by
+    /// default: only the shell is ended, what the user started stays.
+    pub fn set_kill_tree_on_close(&mut self, kill: bool) {
+        self.kill_tree_on_close = kill;
+    }
+
+    /// See `set_kill_tree_on_close`.
+    pub fn kill_tree_on_close(&self) -> bool {
+        self.kill_tree_on_close
     }
 }

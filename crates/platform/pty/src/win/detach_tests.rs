@@ -1,5 +1,5 @@
 use super::*;
-use crate::win::pseudocon::create_kill_on_close_job;
+use crate::win::pseudocon::{create_job, create_kill_on_close_job, set_kill_on_close};
 use winapi::um::winbase::CREATE_SUSPENDED;
 
 struct TestProcess {
@@ -122,12 +122,87 @@ fn killer_without_process_handle_still_reaps_its_owned_job_children() {
     let child = TestProcess::spawn(Some(root.as_raw_handle() as _));
     let mut killer = crate::win::WinChildKiller {
         proc: None,
-        job: Arc::new(std::sync::Mutex::new(crate::win::JobState::new(Some(root)))),
+        job: Arc::new(std::sync::Mutex::new(crate::win::JobState::new(
+            Some(root),
+            true,
+        ))),
     };
     let mut cloned = killer.clone_killer();
     cloned.kill().unwrap();
     assert_eq!(child.wait(5000), WAIT_OBJECT_0);
     killer.kill().unwrap();
+}
+
+#[test]
+fn closing_a_job_that_does_not_kill_on_close_leaves_its_processes() {
+    let job = create_job(false).unwrap();
+    let child = TestProcess::spawn(Some(job.as_raw_handle() as _));
+    drop(job);
+    assert_eq!(
+        child.wait(500),
+        WAIT_TIMEOUT,
+        "the process outlives its job"
+    );
+}
+
+#[test]
+fn closing_a_job_that_kills_on_close_ends_its_processes() {
+    let job = create_job(true).unwrap();
+    let child = TestProcess::spawn(Some(job.as_raw_handle() as _));
+    drop(job);
+    assert_eq!(child.wait(5000), WAIT_OBJECT_0);
+}
+
+#[test]
+fn the_choice_changes_while_the_job_is_open() {
+    let job = create_job(false).unwrap();
+    let child = TestProcess::spawn(Some(job.as_raw_handle() as _));
+    set_kill_on_close(job.as_raw_handle() as _, true).unwrap();
+    drop(job);
+    assert_eq!(
+        child.wait(5000),
+        WAIT_OBJECT_0,
+        "switched on: ended with the job"
+    );
+
+    let job = create_job(true).unwrap();
+    let child = TestProcess::spawn(Some(job.as_raw_handle() as _));
+    set_kill_on_close(job.as_raw_handle() as _, false).unwrap();
+    drop(job);
+    assert_eq!(child.wait(500), WAIT_TIMEOUT, "switched off: left running");
+}
+
+#[test]
+fn a_pane_job_state_applies_and_reports_the_choice() {
+    let job = create_job(false).unwrap();
+    let child = TestProcess::spawn(Some(job.as_raw_handle() as _));
+    let mut state = crate::win::JobState::new(Some(job), false);
+    assert!(!state.kill_on_close);
+    state.set_kill_on_close(true).unwrap();
+    assert!(state.kill_on_close);
+    drop(state.take());
+    assert_eq!(child.wait(5000), WAIT_OBJECT_0);
+    assert!(
+        state.set_kill_on_close(false).is_err(),
+        "a closed job cannot be changed"
+    );
+    assert!(state.kill_on_close, "a failed change keeps the old choice");
+}
+
+#[test]
+fn a_killer_leaves_the_tree_when_the_pane_does_not_end_it() {
+    use crate::ChildKiller;
+    let root = create_job(false).unwrap();
+    let child = TestProcess::spawn(Some(root.as_raw_handle() as _));
+    let mut killer = crate::win::WinChildKiller {
+        proc: None,
+        job: Arc::new(std::sync::Mutex::new(crate::win::JobState::new(
+            Some(root),
+            false,
+        ))),
+    };
+    killer.kill().unwrap();
+    assert_eq!(child.wait(500), WAIT_TIMEOUT);
 }
 
 #[test]

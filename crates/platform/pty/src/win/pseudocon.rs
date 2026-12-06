@@ -114,7 +114,14 @@ where
     Ok((result, job))
 }
 
+#[cfg(test)]
 pub(super) fn create_kill_on_close_job() -> anyhow::Result<OwnedHandle> {
+    create_job(true)
+}
+
+/// An unnamed job that does not end its processes when its last handle
+/// closes unless `kill_on_close` says so.
+pub(super) fn create_job(kill_on_close: bool) -> anyhow::Result<OwnedHandle> {
     // SAFETY: Null attributes and name request a non-inheritable, unnamed job.
     let raw = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
     if raw.is_null() {
@@ -123,13 +130,23 @@ pub(super) fn create_kill_on_close_job() -> anyhow::Result<OwnedHandle> {
     }
     // SAFETY: CreateJobObjectW returned a valid owned HANDLE.
     let job = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+    set_kill_on_close(job.as_raw_handle() as _, kill_on_close)?;
+    Ok(job)
+}
+
+/// Whether closing the last handle of `job` ends the processes still in it.
+pub(super) fn set_kill_on_close(job: HANDLE, kill_on_close: bool) -> anyhow::Result<()> {
     // SAFETY: This WinAPI information struct is valid when zero-initialized.
     let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    info.BasicLimitInformation.LimitFlags = if kill_on_close {
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    } else {
+        0
+    };
     // SAFETY: `job` is live and `info` is a valid input of the declared size.
     let set_res = unsafe {
         SetInformationJobObject(
-            job.as_raw_handle() as _,
+            job,
             JobObjectExtendedLimitInformation,
             &mut info as *mut _ as *mut _,
             mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -139,7 +156,7 @@ pub(super) fn create_kill_on_close_job() -> anyhow::Result<OwnedHandle> {
         let error = IoError::last_os_error();
         bail!("SetInformationJobObject failed: {}", error);
     }
-    Ok(job)
+    Ok(())
 }
 
 pub struct PseudoCon {
@@ -262,8 +279,11 @@ impl PseudoCon {
         let cmd_os = OsString::from_wide(&cmdline);
         let cwd = cmd.current_directory();
         let require_job = job_object_required();
-        let (proc, required_job) =
-            spawn_with_prepared_job(require_job, create_kill_on_close_job, |job| {
+        let kill_tree = cmd.kill_tree_on_close();
+        let (proc, required_job) = spawn_with_prepared_job(
+            require_job,
+            || create_job(kill_tree),
+            |job| {
                 // SAFETY: STARTUPINFOEXW is valid when zero-initialized.
                 let mut si: STARTUPINFOEXW = unsafe { mem::zeroed() };
                 si.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -320,12 +340,13 @@ impl PseudoCon {
                 // SAFETY: CreateProcessW initialized the owned process handle.
                 let proc = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
                 Ok(proc)
-            })?;
+            },
+        )?;
 
         let job = if require_job {
             required_job
         } else {
-            match create_kill_on_close_job() {
+            match create_job(kill_tree) {
                 Ok(job) => {
                     // SAFETY: Both job and process handles are live; neither is transferred.
                     let assigned = unsafe {
@@ -361,7 +382,7 @@ impl PseudoCon {
 
         Ok(WinChild {
             proc: Mutex::new(proc),
-            job: std::sync::Arc::new(Mutex::new(super::JobState::new(job))),
+            job: std::sync::Arc::new(Mutex::new(super::JobState::new(job, kill_tree))),
             exit_waiter: None,
         })
     }
