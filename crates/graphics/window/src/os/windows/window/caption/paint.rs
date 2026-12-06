@@ -8,7 +8,16 @@ pub(super) struct CaptionPaint {
     pub title_wide: Vec<u16>,
     pub status_wide: Vec<Vec<u16>>,
     pub font: Option<CaptionFont>,
+    pub glyph_font: Option<CaptionFont>,
     pub appearance: Appearance,
+    pub buttons: ButtonState,
+}
+
+/// The button under the mouse, and the one a press started on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ButtonState {
+    pub hover: Option<layout::Button>,
+    pub pressed: Option<layout::Button>,
 }
 
 impl Default for CaptionPaint {
@@ -17,7 +26,9 @@ impl Default for CaptionPaint {
             title_wide: Vec::new(),
             status_wide: Vec::new(),
             font: None,
+            glyph_font: None,
             appearance: Appearance::Light,
+            buttons: ButtonState::default(),
         }
     }
 }
@@ -163,6 +174,24 @@ impl CaptionPaint {
                 }
             }
         }
+        if self.glyph_font.as_ref().map(|font| font.dpi) != Some(dpi) {
+            // SAFETY: LOGFONTW is a C struct of scalar fields; the face name fits its buffer.
+            let mut logfont: LOGFONTW = unsafe { std::mem::zeroed() };
+            logfont.lfHeight = -((dpi.saturating_mul(10) / 96) as i32);
+            logfont.lfCharSet = DEFAULT_CHARSET as u8;
+            for (slot, unit) in logfont
+                .lfFaceName
+                .iter_mut()
+                .zip("Segoe MDL2 Assets".encode_utf16())
+            {
+                *slot = unit;
+            }
+            // SAFETY: CreateFontIndirectW copies this initialized LOGFONT; we own its result.
+            let font = unsafe { CreateFontIndirectW(&logfont) };
+            if !font.is_null() {
+                self.glyph_font = Some(CaptionFont { handle: font, dpi });
+            }
+        }
         // SAFETY: dc is a live paint DC. A successful SaveDC is paired by SavedDc.
         let saved = unsafe { SaveDC(dc) };
         if saved == 0 {
@@ -171,9 +200,6 @@ impl CaptionPaint {
         let _restore = SavedDc(dc, saved);
         // SAFETY: GDI objects are used exclusively on the GUI thread; stock brush is borrowed.
         unsafe {
-            if let Some(font) = &self.font {
-                SelectObject(dc, font.handle as _);
-            }
             let mut rect = RECT::default();
             GetClientRect(child, &mut rect);
             let dark = matches!(appearance, Appearance::Dark | Appearance::DarkHighContrast);
@@ -203,12 +229,12 @@ impl CaptionPaint {
             };
             SetDCBrushColor(dc, background);
             FillRect(dc, &rect, GetStockObject(DC_BRUSH as i32) as _);
-            let (_, _, text_top) = layout::caption_insets(
-                rect.bottom,
-                GetSystemMetricsForDpi(SM_CYCAPTION, dpi),
-                IsZoomed(parent) != FALSE,
-            );
-            rect.top = text_top;
+            let boxes = boxes(parent);
+            self.paint_buttons(dc, parent, &rect, dpi, boxes, foreground);
+            if let Some(font) = &self.font {
+                SelectObject(dc, font.handle as _);
+            }
+            rect.right = layout::buttons_left(rect.right, dpi, boxes);
             SetTextColor(dc, foreground);
             SetBkMode(dc, TRANSPARENT as i32);
 
@@ -260,6 +286,106 @@ impl CaptionPaint {
                 draw(dc, &self.status_wide[index], &mut status_rect, 0);
             }
         }
+    }
+}
+
+impl CaptionPaint {
+    /// # Safety
+    /// dc and parent must be live on this thread; rect is the band's client rectangle.
+    unsafe fn paint_buttons(
+        &self,
+        dc: HDC,
+        parent: HWND,
+        rect: &RECT,
+        dpi: u32,
+        boxes: layout::Boxes,
+        foreground: COLORREF,
+    ) {
+        let dark = matches!(
+            self.appearance,
+            Appearance::Dark | Appearance::DarkHighContrast
+        );
+        let high_contrast = matches!(
+            self.appearance,
+            Appearance::LightHighContrast | Appearance::DarkHighContrast
+        );
+        // SAFETY: GDI calls on the live paint DC; the glyph font outlives the call.
+        unsafe {
+            if let Some(font) = &self.glyph_font {
+                SelectObject(dc, font.handle as _);
+            }
+            SetBkMode(dc, TRANSPARENT as i32);
+            let maximized = IsZoomed(parent) != FALSE;
+            for (button, range) in layout::buttons(rect.right, dpi, boxes) {
+                let hover = self.buttons.hover == Some(button);
+                let pressed = hover && self.buttons.pressed == Some(button);
+                let fill = button_fill(button, hover, pressed, dark, high_contrast);
+                let mut cell = RECT {
+                    left: range.start,
+                    right: range.end,
+                    ..*rect
+                };
+                if let Some(fill) = fill {
+                    SetDCBrushColor(dc, fill);
+                    FillRect(dc, &cell, GetStockObject(DC_BRUSH as i32) as _);
+                }
+                SetTextColor(
+                    dc,
+                    if high_contrast && hover {
+                        GetSysColor(COLOR_HIGHLIGHTTEXT)
+                    } else if button == layout::Button::Close && hover {
+                        RGB(255, 255, 255)
+                    } else {
+                        foreground
+                    },
+                );
+                let glyph: [u16; 1] = [match button {
+                    layout::Button::Minimize => 0xE921,
+                    layout::Button::Maximize if maximized => 0xE923,
+                    layout::Button::Maximize => 0xE922,
+                    layout::Button::Close => 0xE8BB,
+                }];
+                draw(dc, &glyph, &mut cell, DT_CENTER);
+            }
+        }
+    }
+}
+
+/// Background of a button, `None` when it shows the band's own.
+fn button_fill(
+    button: layout::Button,
+    hover: bool,
+    pressed: bool,
+    dark: bool,
+    high_contrast: bool,
+) -> Option<COLORREF> {
+    if !hover {
+        return None;
+    }
+    if high_contrast {
+        // SAFETY: GetSysColor reads a system colour; no pointers.
+        return Some(unsafe { GetSysColor(COLOR_HIGHLIGHT) });
+    }
+    Some(match (button == layout::Button::Close, pressed, dark) {
+        (true, false, _) => RGB(232, 17, 35),
+        (true, true, _) => RGB(241, 112, 122),
+        (false, false, false) => RGB(229, 229, 229),
+        (false, true, false) => RGB(204, 204, 204),
+        (false, false, true) => RGB(55, 55, 55),
+        (false, true, true) => RGB(80, 80, 80),
+    })
+}
+
+/// The buttons the parent's style asks for.
+///
+/// # Safety
+/// parent must be a live window.
+pub(super) unsafe fn boxes(parent: HWND) -> layout::Boxes {
+    // SAFETY: scalar style query on a live window.
+    let style = unsafe { GetWindowLongW(parent, GWL_STYLE) } as u32;
+    layout::Boxes {
+        minimize: style & WS_MINIMIZEBOX != 0,
+        maximize: style & WS_MAXIMIZEBOX != 0,
     }
 }
 

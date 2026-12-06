@@ -1,4 +1,4 @@
-//! Opaque 32-bit backing surface for a caption over DWM's extended frame.
+//! Opaque 32-bit backing surface for the caption band.
 use super::*;
 use std::convert::TryFrom;
 use winapi::um::wingdi::*;
@@ -194,6 +194,23 @@ mod tests {
                 glyph_pixels > 0,
                 "child must paint even without parent Rust state"
             );
+            let pixel_at = |x: usize, y: usize| *target.pixels.add(y * 260 + x) & 0x00ff_ffff;
+            let close = super::super::layout::Button::Close;
+            state.borrow_mut().buttons.hover = Some(close);
+            super::super::paint::paint_in_dc(child, target.dc);
+            GdiFlush();
+            assert_eq!(pixel_at(258, 2), 0x00e8_1123, "hovered close is red");
+            let width =
+                super::super::layout::button_width(GetDpiForWindow(parent).max(96)) as usize;
+            assert_eq!(pixel_at(258 - width, 2), 0x00ff_ffff, "other buttons stay");
+            state.borrow_mut().buttons.pressed = Some(close);
+            super::super::paint::paint_in_dc(child, target.dc);
+            GdiFlush();
+            assert_eq!(pixel_at(258, 2), 0x00f1_707a, "pressed close is lighter");
+            state.borrow_mut().buttons = Default::default();
+            super::super::paint::paint_in_dc(child, target.dc);
+            GdiFlush();
+            assert_eq!(pixel_at(258, 2), 0x00ff_ffff, "no hover, no fill");
             assert_eq!(Rc::strong_count(&state), 2);
             drop(window);
             assert_eq!(Rc::strong_count(&state), 1);
@@ -202,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn native_buttons_get_transparent_background_without_erasing_content() {
+    fn terminal_invalidation_leaves_the_caption_alone() {
         struct TestWindow(HWND);
         impl Drop for TestWindow {
             fn drop(&mut self) {
@@ -212,7 +229,7 @@ mod tests {
                 }
             }
         }
-        // SAFETY: private hidden HWND and DIB, all accessed and released on this thread.
+        // SAFETY: private hidden HWND, accessed and destroyed on this thread.
         unsafe {
             let class = wide_string("STATIC");
             let hwnd = CreateWindowExW(
@@ -243,45 +260,6 @@ mod tests {
             let mut client = RECT::default();
             assert_ne!(GetClientRect(hwnd, &mut client), 0);
             assert!(client.bottom > 31);
-            let surface = Surface::new(null_mut(), client.right, client.bottom).unwrap();
-            SetDCBrushColor(surface.dc, RGB(255, 255, 255));
-            assert_ne!(
-                FillRect(surface.dc, &client, GetStockObject(DC_BRUSH as i32) as _),
-                0
-            );
-            super::super::clear_frame_background(hwnd, surface.dc);
-            GdiFlush();
-            assert_eq!(
-                *surface.pixels, 0,
-                "frame must be transparent premultiplied black, not white"
-            );
-            let body = 31 * surface.width as usize;
-            assert_eq!(
-                *surface.pixels.add(body) & 0x00ff_ffff,
-                0x00ff_ffff,
-                "caption clearing must not touch terminal content"
-            );
-            assert_ne!(
-                SetPropA(
-                    hwnd,
-                    super::super::LABEL_WIDTH.as_ptr().cast(),
-                    100usize as _
-                ),
-                0
-            );
-            FillRect(surface.dc, &client, GetStockObject(DC_BRUSH as i32) as _);
-            super::super::clear_frame_background(hwnd, surface.dc);
-            GdiFlush();
-            assert_eq!(
-                *surface.pixels & 0x00ff_ffff,
-                0x00ff_ffff,
-                "parent must not erase the caption child's labels"
-            );
-            assert_eq!(
-                *surface.pixels.add(100),
-                0,
-                "buttons still need transparent black"
-            );
 
             // Hidden windows have no update region; show the fixture outside all monitors.
             assert_ne!(
@@ -307,57 +285,6 @@ mod tests {
                 "terminal invalidation must exclude the caption"
             );
             assert_eq!(update.bottom, client.bottom);
-        }
-    }
-
-    #[test]
-    fn the_padding_clip_leaves_everything_below_the_padding_rows() {
-        struct TestWindow(HWND);
-        impl Drop for TestWindow {
-            fn drop(&mut self) {
-                // SAFETY: this test owns the hidden window on the creating thread.
-                unsafe {
-                    DestroyWindow(self.0);
-                }
-            }
-        }
-        // SAFETY: private hidden HWND, destroyed by the guard on this thread.
-        unsafe {
-            let class = wide_string("STATIC");
-            let hwnd = CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                class.as_ptr(),
-                class.as_ptr(),
-                WS_OVERLAPPEDWINDOW,
-                0,
-                0,
-                320,
-                200,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            );
-            assert!(!hwnd.is_null());
-            let _window = TestWindow(hwnd);
-            let mut rect = RECT::default();
-            assert_eq!(GetWindowRgnBox(hwnd, &mut rect), 0, "no region to start");
-            assert!(super::super::apply_top_clip(hwnd, Some((8, 320, 200))));
-            assert_ne!(GetWindowRgnBox(hwnd, &mut rect), 0);
-            assert_eq!(
-                (rect.left, rect.top, rect.right, rect.bottom),
-                (0, 8, 320, 200)
-            );
-            assert!(
-                super::super::set_frame_policy(hwnd, true),
-                "DWM accepts the policy for a window with a region"
-            );
-            assert!(super::super::apply_top_clip(hwnd, None));
-            assert_eq!(GetWindowRgnBox(hwnd, &mut rect), 0, "region removed");
-            assert!(
-                super::super::set_frame_policy(hwnd, false),
-                "DWM accepts the choice going back to the window style"
-            );
         }
     }
 

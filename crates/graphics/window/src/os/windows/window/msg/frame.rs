@@ -725,11 +725,7 @@ pub(in crate::os::windows::window) fn apply_theme(hwnd: HWND) -> Option<LRESULT>
                 &MARGINS {
                     cxLeftWidth: margins,
                     cxRightWidth: margins,
-                    cyTopHeight: if margins < 0 {
-                        margins
-                    } else {
-                        caption::height(hwnd)
-                    },
+                    cyTopHeight: margins,
                     cyBottomHeight: margins,
                 },
             );

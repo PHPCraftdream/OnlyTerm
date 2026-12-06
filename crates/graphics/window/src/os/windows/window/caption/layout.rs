@@ -6,112 +6,100 @@ pub(super) struct CaptionLayout {
     pub status: Option<(usize, Range<i32>)>,
 }
 
-pub(super) fn native_button_reserve(
-    window_width: i32,
-    client_left: i32,
-    client_width: i32,
-    frame: i32,
-    button_left: i32,
-    button_right: i32,
-) -> Option<i32> {
-    let client_right = client_left.checked_add(client_width)?;
-    if button_right <= button_left
-        || button_right > window_width
-        || button_right < window_width.saturating_sub(frame.saturating_add(2))
-        || button_left < client_left
-        || button_left >= client_right
-    {
-        return None;
-    }
-    Some(client_right - button_left)
+/// A caption button drawn by the band itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Button {
+    Minimize,
+    Maximize,
+    Close,
 }
 
-pub(super) fn caption_width(
-    client_width: i32,
+impl Button {
+    /// The hit-test code Windows knows the button by (snap layouts, accessibility).
+    pub(super) fn hit(self) -> isize {
+        use winapi::um::winuser::{HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+        match self {
+            Self::Minimize => HTMINBUTTON,
+            Self::Maximize => HTMAXBUTTON,
+            Self::Close => HTCLOSE,
+        }
+    }
+
+    pub(super) fn from_hit(hit: isize) -> Option<Self> {
+        [Self::Minimize, Self::Maximize, Self::Close]
+            .into_iter()
+            .find(|button| button.hit() == hit)
+    }
+
+    /// The `WM_SYSCOMMAND` a click sends.
+    pub(super) fn command(self, maximized: bool) -> usize {
+        use winapi::um::winuser::{SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE};
+        match self {
+            Self::Minimize => SC_MINIMIZE,
+            Self::Maximize if maximized => SC_RESTORE,
+            Self::Maximize => SC_MAXIMIZE,
+            Self::Close => SC_CLOSE,
+        }
+    }
+}
+
+/// Which buttons the window style asks for; close is always there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Boxes {
+    pub minimize: bool,
+    pub maximize: bool,
+}
+
+/// Width of one button: 46 px at 96 DPI, as Windows 10 draws them.
+pub(super) fn button_width(dpi: u32) -> i32 {
+    (dpi.saturating_mul(46) / 96).min(i32::MAX as u32) as i32
+}
+
+/// The buttons from the right edge leftwards, with their x ranges in band pixels.
+pub(super) fn buttons(
+    band_width: i32,
     dpi: u32,
-    native_reserve: Option<i32>,
-    cached: &mut Option<(u32, i32)>,
-) -> i32 {
-    let reserve = if let Some(reserve) = native_reserve {
-        *cached = Some((dpi, reserve));
-        reserve
-    } else if let Some((old_dpi, reserve)) = *cached {
-        (i64::from(reserve) * i64::from(dpi) / i64::from(old_dpi.max(1)))
-            .clamp(0, i64::from(i32::MAX)) as i32
-    } else {
-        (dpi.saturating_mul(160) / 96).min(i32::MAX as u32) as i32
-    };
-    client_width.saturating_sub(reserve).max(0)
+    boxes: Boxes,
+) -> impl Iterator<Item = (Button, Range<i32>)> {
+    let width = button_width(dpi);
+    [
+        Some(Button::Close),
+        boxes.maximize.then_some(Button::Maximize),
+        boxes.minimize.then_some(Button::Minimize),
+    ]
+    .into_iter()
+    .flatten()
+    .scan(band_width.max(0), move |right, button| {
+        let end = *right;
+        *right = end.saturating_sub(width).max(0);
+        Some((button, *right..end))
+    })
 }
 
-/// Use the native per-button horizontal bounds across the visible caption band.
-pub(super) fn button_contains(
-    button: Range<i32>,
-    caption_x: Range<i32>,
-    caption_y: Range<i32>,
-    point: (i32, i32),
-) -> bool {
-    (button.start.max(caption_x.start)..button.end.min(caption_x.end)).contains(&point.0)
-        && caption_y.contains(&point.1)
+pub(super) fn button_at(band_width: i32, dpi: u32, boxes: Boxes, x: i32) -> Option<Button> {
+    buttons(band_width, dpi, boxes)
+        .find(|(_, range)| range.contains(&x))
+        .map(|(button, _)| button)
 }
 
-/// Consume the old caption and invisible resize padding without moving terminal content.
-pub(super) fn caption_insets(
-    native_top: i32,
-    caption_height: i32,
-    maximized: bool,
-) -> (i32, i32, i32) {
+/// Where the buttons start: the right limit of the title.
+pub(super) fn buttons_left(band_width: i32, dpi: u32, boxes: Boxes) -> i32 {
+    buttons(band_width, dpi, boxes)
+        .last()
+        .map_or(band_width.max(0), |(_, range)| range.start)
+}
+
+/// `(top, band)`: rows of the native top frame cut from the client area, and
+/// the band height. A maximized window keeps its invisible resize padding out
+/// of the client area, so nothing is painted above the work area; a restored
+/// one paints its band over that padding, which stays a resize edge.
+pub(super) fn caption_insets(native_top: i32, caption_height: i32, maximized: bool) -> (i32, i32) {
     let native_top = native_top.max(0);
-    let frame = native_top - caption_height.clamp(0, native_top);
-    // DWM needs zero top inset, including when maximized, to own button hover/hit testing.
-    // https://handmade.network/forums/articles/t/9073 ("rect->top += 1" reproduction).
-    let text_top = if maximized { frame } else { 0 };
-    (0, native_top, text_top)
-}
-
-/// Rows of a maximized window above the work area: the invisible resize
-/// padding, which lies over an app bar (a top-docked taskbar) when there is one.
-pub(super) fn top_overhang(window_top: i32, work_top: i32) -> i32 {
-    work_top.saturating_sub(window_top).max(0)
-}
-
-/// `(top, width, height)` of the window region that keeps the overhang rows
-/// (the first `top` rows, window coordinates) from showing the band or DWM's frame.
-pub(super) fn top_clip(width: i32, height: i32, top: i32) -> Option<(i32, i32, i32)> {
-    (top > 0 && width > 0 && height > top).then_some((top, width, height))
-}
-
-/// The DWM non-client rendering policy for a window that has (`true`) or has
-/// not a region: with a region DWM falls back to the classic frame unless it
-/// is forced to keep its own.
-pub(super) fn frame_policy(clipped: bool) -> u32 {
-    use winapi::um::dwmapi::{DWMNCRP_ENABLED, DWMNCRP_USEWINDOWSTYLE};
-    if clipped {
-        DWMNCRP_ENABLED
+    if maximized {
+        let frame = native_top - caption_height.clamp(0, native_top);
+        (frame, native_top - frame)
     } else {
-        DWMNCRP_USEWINDOWSTYLE
-    }
-}
-
-/// A window region: `(top, width, height)`, see `top_clip`.
-pub(super) type Clip = (i32, i32, i32);
-
-/// What to do with the window region after the geometry is read.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum ClipStep {
-    /// Leave the region as it is.
-    Keep,
-    /// Make this the region (`None`: remove it).
-    Apply(Option<Clip>),
-}
-
-/// `now`: the wanted region, or `None` when the geometry could not be read.
-/// `applied`: the region the window has. Only a readable, different wish is
-/// acted on: an unreadable geometry must not remove a region that is needed.
-pub(super) fn clip_step(now: Option<Option<Clip>>, applied: Option<Clip>) -> ClipStep {
-    match now {
-        Some(wanted) if wanted != applied => ClipStep::Apply(wanted),
-        _ => ClipStep::Keep,
+        (0, native_top)
     }
 }
 
@@ -147,99 +135,85 @@ pub(super) fn layout(
 mod tests {
     use super::*;
 
+    const ALL: Boxes = Boxes {
+        minimize: true,
+        maximize: true,
+    };
+
     #[test]
-    fn stale_button_bounds_cannot_cover_buttons_after_restore_or_maximize() {
-        let mut reserve = None;
-        let maximized = native_button_reserve(1788, 8, 1772, 8, 1633, 1779);
-        assert_eq!(caption_width(1772, 96, maximized, &mut reserve), 1625);
-        let stale = native_button_reserve(1240, 8, 1224, 8, 1633, 1779);
-        assert_eq!(stale, None);
-        assert_eq!(caption_width(1224, 96, stale, &mut reserve), 1077);
-        let stale = native_button_reserve(1788, 8, 1772, 8, 1085, 1231);
-        assert_eq!(stale, None);
-        assert_eq!(caption_width(1772, 96, stale, &mut reserve), 1625);
+    fn buttons_sit_at_the_right_edge_close_last() {
+        let all: Vec<_> = buttons(1000, 96, ALL).collect();
+        assert_eq!(
+            all,
+            [
+                (Button::Close, 954..1000),
+                (Button::Maximize, 908..954),
+                (Button::Minimize, 862..908),
+            ]
+        );
+        assert_eq!(buttons_left(1000, 96, ALL), 862);
+        assert_eq!(buttons_left(1000, 144, ALL), 1000 - 3 * 69);
     }
 
     #[test]
-    fn unavailable_button_bounds_reserve_space_at_the_current_dpi() {
-        assert_eq!(caption_width(1000, 144, None, &mut None), 760);
-        assert_eq!(caption_width(1000, 144, None, &mut Some((96, 148))), 778);
-        assert_eq!(caption_width(100, 96, None, &mut None), 0);
+    fn a_style_without_boxes_shows_only_close() {
+        let none = Boxes {
+            minimize: false,
+            maximize: false,
+        };
+        assert_eq!(
+            buttons(500, 96, none).collect::<Vec<_>>(),
+            [(Button::Close, 454..500)]
+        );
+        let no_max = Boxes {
+            minimize: true,
+            maximize: false,
+        };
+        assert_eq!(button_at(500, 96, no_max, 430), Some(Button::Minimize));
     }
 
     #[test]
-    fn maximized_buttons_cover_the_visible_top_edge_but_not_the_terminal() {
-        // Native TITLEBARINFOEX bounds include the invisible maximize frame.
-        assert!(button_contains(1678..1724, 0..1772, 0..23, (1701, 0)));
-        assert!(button_contains(1724..1780, 0..1772, 0..23, (1771, 17)));
-        assert!(!button_contains(1724..1780, 0..1772, 0..23, (1772, 17)));
-        assert!(!button_contains(1724..1780, 0..1772, 0..23, (1750, 23)));
+    fn hits_end_at_the_button_edges() {
+        assert_eq!(button_at(1000, 96, ALL, 999), Some(Button::Close));
+        assert_eq!(button_at(1000, 96, ALL, 954), Some(Button::Close));
+        assert_eq!(button_at(1000, 96, ALL, 953), Some(Button::Maximize));
+        assert_eq!(button_at(1000, 96, ALL, 862), Some(Button::Minimize));
+        assert_eq!(button_at(1000, 96, ALL, 861), None);
+        assert_eq!(button_at(1000, 96, ALL, 1000), None);
     }
 
     #[test]
-    fn caption_uses_resize_padding_but_content_keeps_its_native_origin() {
+    fn a_narrow_band_never_gets_negative_ranges() {
+        for (_, range) in buttons(60, 96, ALL) {
+            assert!(range.start >= 0 && range.start <= range.end && range.end <= 60);
+        }
+        assert_eq!(buttons_left(0, 96, ALL), 0);
+    }
+
+    #[test]
+    fn hit_codes_and_commands_round_trip() {
+        use winapi::um::winuser::*;
+        for button in [Button::Minimize, Button::Maximize, Button::Close] {
+            assert_eq!(Button::from_hit(button.hit()), Some(button));
+        }
+        assert_eq!(Button::from_hit(HTCAPTION), None);
+        assert_eq!(Button::Maximize.command(false), SC_MAXIMIZE);
+        assert_eq!(Button::Maximize.command(true), SC_RESTORE);
+        assert_eq!(Button::Close.command(true), SC_CLOSE);
+        assert_eq!(Button::Minimize.command(false), SC_MINIMIZE);
+    }
+
+    #[test]
+    fn a_maximized_client_starts_below_the_resize_padding() {
         for (native_top, caption, restored, maximized) in [
-            (31, 23, (0, 31, 0), (0, 31, 8)),
-            (47, 35, (0, 47, 0), (0, 47, 12)),
-            (26, 23, (0, 26, 0), (0, 26, 3)),
+            (31, 23, (0, 31), (8, 23)),
+            (47, 35, (0, 47), (12, 35)),
+            (26, 23, (0, 26), (3, 23)),
         ] {
             assert_eq!(caption_insets(native_top, caption, false), restored);
             assert_eq!(caption_insets(native_top, caption, true), maximized);
-            assert_eq!(restored.0 + restored.1, native_top);
             assert_eq!(maximized.0 + maximized.1, native_top);
-            assert_eq!(maximized.1 - maximized.2, caption);
         }
-    }
-
-    #[test]
-    fn overhang_is_the_part_of_the_window_above_the_work_area() {
-        // Measured: window top 32, work area top 40 under a 40px top bar.
-        assert_eq!(top_overhang(32, 40), 8);
-        // Work area at the monitor edge: the padding is off screen, still 8.
-        assert_eq!(top_overhang(-8, 0), 8);
-        assert_eq!(top_overhang(40, 40), 0);
-        assert_eq!(top_overhang(50, 40), 0);
-    }
-
-    #[test]
-    fn an_unreadable_geometry_keeps_the_region() {
-        assert_eq!(clip_step(None, Some((8, 1640, 1016))), ClipStep::Keep);
-        assert_eq!(clip_step(None, None), ClipStep::Keep);
-    }
-
-    #[test]
-    fn the_region_already_in_place_is_kept() {
-        let clip = Some((8, 1640, 1016));
-        assert_eq!(clip_step(Some(clip), clip), ClipStep::Keep);
-        assert_eq!(clip_step(Some(None), None), ClipStep::Keep);
-    }
-
-    #[test]
-    fn a_different_wish_is_applied_including_removal() {
-        let clip = (8, 1640, 1016);
-        assert_eq!(
-            clip_step(Some(Some(clip)), None),
-            ClipStep::Apply(Some(clip))
-        );
-        assert_eq!(
-            clip_step(Some(Some((8, 1500, 900))), Some(clip)),
-            ClipStep::Apply(Some((8, 1500, 900)))
-        );
-        assert_eq!(clip_step(Some(None), Some(clip)), ClipStep::Apply(None));
-    }
-
-    #[test]
-    fn a_clipped_window_keeps_the_dwm_frame_and_an_unclipped_one_follows_its_style() {
-        assert_eq!(frame_policy(true), 2, "DWMNCRP_ENABLED");
-        assert_eq!(frame_policy(false), 0, "DWMNCRP_USEWINDOWSTYLE");
-    }
-
-    #[test]
-    fn clip_hides_only_the_overhang_rows() {
-        assert_eq!(top_clip(1640, 1016, 8), Some((8, 1640, 1016)));
-        assert_eq!(top_clip(1640, 1016, 0), None);
-        assert_eq!(top_clip(0, 1016, 8), None);
-        assert_eq!(top_clip(1640, 8, 8), None);
     }
 
     #[test]
