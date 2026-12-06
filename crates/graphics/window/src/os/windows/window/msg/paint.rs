@@ -114,8 +114,6 @@ pub(in crate::os::windows::window) unsafe fn wm_paint(
         rgbReserved: [0; 32],
     };
     let hdc = BeginPaint(hwnd, &mut ps);
-    // SAFETY: paint DC uses parent-client coordinates; keep DWM's caption-button layer visible.
-    caption::clear_frame_background(hwnd, hdc);
     // Paint the placeholder spinner here rather than leaving it to
     // `wm_erasebkgnd`. That handler can never do it during our own paint
     // cycle: `BeginPaint` sends `WM_ERASEBKGND` *synchronously*, from
@@ -200,8 +198,6 @@ pub(super) unsafe fn wm_erasebkgnd(
     wparam: WPARAM,
     _lparam: LPARAM,
 ) -> Option<LRESULT> {
-    // SAFETY: WM_ERASEBKGND supplies a live parent-client paint DC.
-    caption::clear_frame_background(hwnd, wparam as HDC);
     let inner = match rc_from_hwnd(hwnd) {
         Some(inner) => inner,
         // No `WindowInner` yet (e.g. during early window-creation messages

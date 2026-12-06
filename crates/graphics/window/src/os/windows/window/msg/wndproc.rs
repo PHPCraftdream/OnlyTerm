@@ -67,7 +67,7 @@ unsafe fn do_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> 
             | WM_NCLBUTTONUP
             | WM_NCLBUTTONDBLCLK
     ) {
-        // SAFETY: forward unchanged non-client messages to DWM before application hit testing.
+        // SAFETY: unchanged non-client messages of this window, before application hit testing.
         if let Some(result) = unsafe { caption::non_client_message(hwnd, msg, wparam, lparam) } {
             return Some(result);
         }
@@ -164,24 +164,7 @@ pub(in crate::os::windows::window) unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match std::panic::catch_unwind(|| {
-        // SAFETY: DWM receives the original window message before custom frame handling.
-        let dwm = unsafe { caption::dwm_message(hwnd, msg, wparam, lparam) };
-        if matches!(
-            msg,
-            WM_NCHITTEST
-                | WM_NCMOUSEMOVE
-                | WM_NCMOUSEHOVER
-                | WM_NCMOUSELEAVE
-                | WM_NCLBUTTONDOWN
-                | WM_NCLBUTTONUP
-                | WM_NCLBUTTONDBLCLK
-        ) {
-            if let Some(result) = dwm {
-                return result;
-            }
-        }
         do_wnd_proc(hwnd, msg, wparam, lparam)
-            .or(dwm)
             .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
     }) {
         Ok(result) => result,

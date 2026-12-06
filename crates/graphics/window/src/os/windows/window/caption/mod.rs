@@ -1,4 +1,5 @@
-//! A client-painted caption band; Windows retains its caption buttons and frame.
+//! A client-painted caption band with its own caption buttons; Windows keeps
+//! only the resize frame and its shadow.
 use super::{rc_from_hwnd, wide_string, Appearance, WindowInner};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -8,10 +9,7 @@ use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use winapi::shared::minwindef::*;
 use winapi::shared::windef::*;
-use winapi::um::dwmapi::{
-    DwmDefWindowProc, DwmGetWindowAttribute, DwmIsCompositionEnabled, DwmSetWindowAttribute,
-    DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_NCRENDERING_POLICY,
-};
+use winapi::um::dwmapi::{DwmGetWindowAttribute, DwmIsCompositionEnabled};
 use winapi::um::libloaderapi::GetModuleHandleW;
 use winapi::um::winuser::*;
 
@@ -26,133 +24,7 @@ thread_local! {
 // Window properties contain opaque integer flags, never Rust pointers.
 const ENABLED: &[u8] = b"OnlyTerm.CenteredCaption\0";
 const HEIGHT: &[u8] = b"OnlyTerm.CaptionHeight\0";
-const LABEL_WIDTH: &[u8] = b"OnlyTerm.CaptionLabelWidth\0";
 const CLIP_CHILDREN_ADDED: &[u8] = b"OnlyTerm.CaptionClipsChildren\0";
-
-/// # Safety
-/// hwnd must be live on its owning thread; arguments are the original window message.
-pub(super) unsafe fn dwm_message(
-    hwnd: HWND,
-    msg: UINT,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> Option<LRESULT> {
-    // SAFETY: property is scalar and result is an initialized out parameter.
-    unsafe {
-        if GetPropA(hwnd, ENABLED.as_ptr().cast()).is_null() {
-            return None;
-        }
-        let mut result = 0;
-        let handled = DwmDefWindowProc(hwnd, msg, wparam, lparam, &mut result) != FALSE;
-        if matches!(msg, WM_NCCALCSIZE | WM_NCACTIVATE | WM_NCPAINT) {
-            log::debug!(
-                "caption DWM message=0x{:x} hit={} handled={} result={}",
-                msg,
-                wparam,
-                handled,
-                result
-            );
-        }
-        if matches!(msg, WM_NCMOUSEMOVE | WM_NCMOUSEHOVER | WM_NCMOUSELEAVE) {
-            log::trace!(
-                "caption mouse message=0x{:x} hit={} dwm={} result={}",
-                msg,
-                wparam,
-                handled,
-                result
-            );
-        }
-        handled.then_some(result)
-    }
-}
-
-/// The region a maximized window needs so that its invisible top padding stays
-/// hidden. The band covers that padding, and it lies over an app bar when the
-/// work area starts below the monitor edge. `Some(None)`: no region; `None`:
-/// the geometry could not be read, so the current region must stay.
-///
-/// # Safety
-/// hwnd must be a live same-thread top-level HWND.
-unsafe fn top_clip(hwnd: HWND) -> Option<Option<(i32, i32, i32)>> {
-    // SAFETY: scalar queries and initialized out parameters on a live window.
-    unsafe {
-        if height(hwnd) == 0 || IsIconic(hwnd) != FALSE || IsZoomed(hwnd) == FALSE {
-            return Some(None);
-        }
-        let mut outer = RECT::default();
-        if GetWindowRect(hwnd, &mut outer) == FALSE {
-            return None;
-        }
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == FALSE {
-            return None;
-        }
-        Some(layout::top_clip(
-            outer.right - outer.left,
-            outer.bottom - outer.top,
-            layout::top_overhang(outer.top, info.rcWork.top),
-        ))
-    }
-}
-
-/// A window with a region gets the classic frame (small boxed buttons, a light
-/// blue caption) unless DWM is told to keep drawing its own. DWM does not let
-/// the policy be read back, so only whether it was accepted is known.
-///
-/// # Safety
-/// hwnd must be a live same-thread top-level HWND.
-unsafe fn set_frame_policy(hwnd: HWND, clipped: bool) -> bool {
-    let policy: DWORD = layout::frame_policy(clipped);
-    // SAFETY: a DWORD attribute value that outlives the call.
-    let hr = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_NCRENDERING_POLICY,
-            &policy as *const DWORD as *const _,
-            std::mem::size_of::<DWORD>() as u32,
-        )
-    };
-    if hr < 0 {
-        log::warn!("Could not set the caption frame policy: 0x{hr:08x}");
-    }
-    hr >= 0
-}
-
-/// Returns whether the window now has exactly the requested region.
-///
-/// # Safety
-/// hwnd must be a live same-thread top-level HWND.
-unsafe fn apply_top_clip(hwnd: HWND, clip: Option<(i32, i32, i32)>) -> bool {
-    // SAFETY: the region is created here; on success the system owns it.
-    unsafe {
-        let region = match clip {
-            Some((top, width, height)) => {
-                let region = winapi::um::wingdi::CreateRectRgn(0, top, width, height);
-                if region.is_null() {
-                    log::warn!("Could not create the caption clip region");
-                    return false;
-                }
-                region
-            }
-            None => null_mut(),
-        };
-        if SetWindowRgn(hwnd, region, TRUE) != 0 {
-            // Not part of the result: the region is in place either way, and
-            // failing here would only apply it again on every sync.
-            set_frame_policy(hwnd, clip.is_some());
-            return true;
-        }
-        if !region.is_null() {
-            winapi::um::wingdi::DeleteObject(region as _);
-        }
-        log::warn!(
-            "Could not {} the caption clip region",
-            if clip.is_some() { "apply" } else { "remove" }
-        );
-        false
-    }
-}
 
 /// # Safety
 /// hwnd must be a live same-thread top-level HWND.
@@ -186,10 +58,7 @@ pub(super) struct Caption {
     title: String,
     status: Option<(String, String)>,
     paint: Rc<RefCell<paint::CaptionPaint>>,
-    button_reserve: Option<(u32, i32)>,
     geometry: Option<CaptionGeometry>,
-    // Window region last applied (see `top_clip`); None means no region.
-    clip: Option<(i32, i32, i32)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -204,7 +73,10 @@ struct CaptionGeometry {
 
 impl Caption {
     pub(super) fn reset_font(&mut self) {
-        self.paint.borrow_mut().font = None;
+        let mut paint = self.paint.borrow_mut();
+        paint.font = None;
+        paint.glyph_font = None;
+        drop(paint);
         self.geometry = None;
         self.invalidate();
     }
@@ -282,7 +154,6 @@ pub(super) unsafe fn configure(hwnd: HWND, enabled: bool) {
         unsafe {
             RemovePropA(hwnd, ENABLED.as_ptr().cast());
             RemovePropA(hwnd, HEIGHT.as_ptr().cast());
-            RemovePropA(hwnd, LABEL_WIDTH.as_ptr().cast());
             set_child_clipping(hwnd, false);
         }
     }
@@ -331,28 +202,6 @@ pub(super) unsafe fn height(hwnd: HWND) -> i32 {
 pub(super) unsafe fn content_rect(hwnd: HWND, rect: &mut RECT) {
     // SAFETY: same live window as the caller's client rectangle.
     rect.top = (rect.top + unsafe { height(hwnd) }).min(rect.bottom);
-}
-
-/// # Safety
-/// hwnd and dc must be live on the owning thread, in raw parent-client coordinates.
-pub(super) unsafe fn clear_frame_background(hwnd: HWND, dc: HDC) {
-    // SAFETY: black GDI pixels are transparent premultiplied pixels on the extended DWM frame.
-    // The opaque child paints the labels; leave DWM's button area uncovered.
-    unsafe {
-        let h = height(hwnd);
-        if h > 0 && !dc.is_null() {
-            let mut rect = RECT::default();
-            GetClientRect(hwnd, &mut rect);
-            rect.left = (GetPropA(hwnd, LABEL_WIDTH.as_ptr().cast()) as usize as i32)
-                .clamp(0, rect.right.max(0));
-            rect.bottom = h.min(rect.bottom);
-            FillRect(
-                dc,
-                &rect,
-                winapi::um::wingdi::GetStockObject(winapi::um::wingdi::BLACK_BRUSH as i32) as _,
-            );
-        }
-    }
 }
 
 /// # Safety
@@ -405,7 +254,7 @@ pub(super) unsafe fn nc_calc(
             configure(hwnd, false);
             return None;
         }
-        let (top, band, _) = layout::caption_insets(
+        let (top, band) = layout::caption_insets(
             -native.top,
             GetSystemMetricsForDpi(SM_CYCAPTION, dpi),
             IsZoomed(hwnd) != FALSE,
@@ -432,6 +281,22 @@ pub(super) unsafe fn nc_calc(
     Some(0)
 }
 
+/// Changes the button state and repaints the band when it changed. `None`:
+/// the window state is in use, and nothing changes.
+fn with_buttons<R>(hwnd: HWND, change: impl FnOnce(&mut paint::ButtonState) -> R) -> Option<R> {
+    let inner = rc_from_hwnd(hwnd)?;
+    let inner = inner.try_borrow().ok()?;
+    let mut paint = inner.caption.paint.try_borrow_mut().ok()?;
+    let before = paint.buttons;
+    let result = change(&mut paint.buttons);
+    let changed = paint.buttons != before;
+    drop(paint);
+    if changed {
+        inner.caption.invalidate();
+    }
+    Some(result)
+}
+
 /// # Safety
 /// Arguments must be an unmodified message delivered to this live hwnd.
 pub(super) unsafe fn non_client_message(
@@ -446,18 +311,60 @@ pub(super) unsafe fn non_client_message(
         if h == 0 {
             return None;
         }
-        if msg != WM_NCHITTEST {
-            return Some(DefWindowProcW(hwnd, msg, wparam, lparam));
+        // The hit-test code this window's own WM_NCHITTEST returned.
+        let button = layout::Button::from_hit(wparam as LRESULT);
+        match msg {
+            WM_NCHITTEST => return Some(hit_test(hwnd, msg, wparam, lparam, h)),
+            WM_NCMOUSEMOVE => {
+                with_buttons(hwnd, |state| state.hover = button);
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as DWORD,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut track);
+            }
+            WM_NCMOUSELEAVE => {
+                with_buttons(hwnd, |state| *state = paint::ButtonState::default());
+            }
+            // DefWindowProc would run its classic button loop and draw over the band.
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if button.is_some() => {
+                with_buttons(hwnd, |state| {
+                    state.hover = button;
+                    state.pressed = button;
+                });
+                return Some(0);
+            }
+            WM_NCLBUTTONUP => {
+                let pressed = with_buttons(hwnd, |state| state.pressed.take()).flatten();
+                if let Some(button) = button {
+                    if pressed == Some(button) {
+                        PostMessageW(
+                            hwnd,
+                            WM_SYSCOMMAND,
+                            button.command(IsZoomed(hwnd) != FALSE),
+                            0,
+                        );
+                    }
+                    return Some(0);
+                }
+            }
+            _ => {}
         }
+        Some(DefWindowProcW(hwnd, msg, wparam, lparam))
+    }
+}
+
+/// # Safety
+/// The arguments are hwnd's real WM_NCHITTEST; h is its band height.
+unsafe fn hit_test(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM, h: i32) -> LRESULT {
+    // SAFETY: valid message window and parameters; scalar queries only.
+    unsafe {
         let default = DefWindowProcW(hwnd, msg, wparam, lparam);
         if matches!(
             default,
-            HTMINBUTTON
-                | HTMAXBUTTON
-                | HTCLOSE
-                | HTHELP
-                | HTSYSMENU
-                | HTTOP
+            HTTOP
                 | HTTOPLEFT
                 | HTTOPRIGHT
                 | HTLEFT
@@ -466,83 +373,41 @@ pub(super) unsafe fn non_client_message(
                 | HTBOTTOMLEFT
                 | HTBOTTOMRIGHT
         ) {
-            return Some(default);
+            return default;
         }
         let mut point = POINT {
             x: lparam as i16 as i32,
             y: (lparam >> 16) as i16 as i32,
         };
         ScreenToClient(hwnd, &mut point);
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
         if IsZoomed(hwnd) == FALSE && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0 {
-            let dpi = GetDpiForWindow(hwnd).max(96);
             let edge = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi);
             if point.y >= 0 && point.y < edge {
-                let mut client = RECT::default();
-                GetClientRect(hwnd, &mut client);
-                return Some(if point.x < edge {
+                return if point.x < edge {
                     HTTOPLEFT
                 } else if point.x >= client.right - edge {
                     HTTOPRIGHT
                 } else {
                     HTTOP
-                });
+                };
             }
         }
-        if point.y >= 0 && point.y < h {
-            let screen = POINT {
-                x: lparam as i16 as i32,
-                y: (lparam >> 16) as i16 as i32,
-            };
-            if let Some(button) = caption_button_hit(hwnd, screen, h) {
-                return Some(button);
-            }
-            let icon_end = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd).max(96)) + 8;
-            return Some(if point.x >= 0 && point.x < icon_end {
-                HTSYSMENU
-            } else {
-                HTCAPTION
-            });
+        if point.y < 0 || point.y >= h {
+            return default;
         }
-        Some(default)
-    }
-}
-
-/// # Safety
-/// hwnd is live on this thread, point is in screen coordinates, h is its caption band height.
-unsafe fn caption_button_hit(hwnd: HWND, point: POINT, h: i32) -> Option<LRESULT> {
-    // SAFETY: documented fixed-size output structure for WM_GETTITLEBARINFOEX.
-    let mut info: TITLEBARINFOEX = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<TITLEBARINFOEX>() as DWORD;
-    // SAFETY: same-thread synchronous query, no WindowInner borrow is held across reentry.
-    unsafe {
-        SendMessageW(hwnd, WM_GETTITLEBARINFOEX, 0, &mut info as *mut _ as LPARAM);
-        let mut origin = POINT { x: 0, y: 0 };
-        let mut client = RECT::default();
-        ClientToScreen(hwnd, &mut origin);
-        GetClientRect(hwnd, &mut client);
-        for (index, hit) in [
-            (2, HTMINBUTTON),
-            (3, HTMAXBUTTON),
-            (4, HTHELP),
-            (5, HTCLOSE),
-        ] {
-            let rect = info.rgrect[index];
-            if info.rgstate[index]
-                & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN | STATE_SYSTEM_UNAVAILABLE)
-                == 0
-                && rect.bottom > rect.top
-                && layout::button_contains(
-                    rect.left..rect.right,
-                    origin.x..origin.x + client.right,
-                    origin.y..origin.y + h,
-                    (point.x, point.y),
-                )
-            {
-                return Some(hit);
-            }
+        if let Some(button) = layout::button_at(client.right, dpi, paint::boxes(hwnd), point.x) {
+            return button.hit();
+        }
+        let icon_end = GetSystemMetricsForDpi(SM_CXSMICON, dpi) + 8;
+        if point.x >= 0 && point.x < icon_end {
+            HTSYSMENU
+        } else {
+            HTCAPTION
         }
     }
-    None
 }
 
 impl WindowInner {
@@ -557,66 +422,8 @@ impl WindowInner {
         }
     }
 
-    /// Keeps the window region in step with the window; the change itself is
-    /// made after the current message, because it sends messages that re-enter
-    /// the window procedure while `self` is borrowed. `caption.clip` is what
-    /// was last applied successfully, so a failed change is tried again on the
-    /// next sync.
-    fn sync_top_clip(&mut self) {
-        let hwnd = self.hwnd.0;
-        // SAFETY: called only while WindowInner owns a live parent HWND.
-        let wanted = unsafe { top_clip(hwnd) };
-        if layout::clip_step(wanted, self.caption.clip) == layout::ClipStep::Keep {
-            return;
-        }
-        // Bound to this window instance: its HWND can be destroyed and reused
-        // before the task runs.
-        let Some(window) = rc_from_hwnd(hwnd).map(|window| Rc::downgrade(&window)) else {
-            return;
-        };
-        onlyterm_promise::spawn::spawn(async move {
-            let Some(window) = window.upgrade() else {
-                return;
-            };
-            // SAFETY: reading a window long is valid for any HWND value. The
-            // HWND still belongs to this instance only while its user data
-            // holds this instance's pointer (cleared at WM_NCDESTROY).
-            let owner =
-                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowInner>;
-            if !std::ptr::eq(owner, Rc::as_ptr(&window)) {
-                return;
-            }
-            // Applying re-enters the window procedure, which needs the window
-            // state: change nothing while it is in use (a later sync retries).
-            // The guard is gone before the call below.
-            let applied = match window.try_borrow_mut() {
-                Ok(window) => window.caption.clip,
-                Err(_) => return,
-            };
-            // SAFETY: the HWND is this live window, on its GUI thread. The state
-            // is read again: it may have changed since the task was queued.
-            let now = unsafe { top_clip(hwnd) };
-            // Applying sends messages that run this sync again: skip what is
-            // already in place, so they do not apply it over and over.
-            let layout::ClipStep::Apply(now) = layout::clip_step(now, applied) else {
-                return;
-            };
-            // SAFETY: as above.
-            if !unsafe { apply_top_clip(hwnd, now) } {
-                return;
-            }
-            // Not recorded when the state is busy: the next sync applies it again.
-            let recorded = window
-                .try_borrow_mut()
-                .map(|mut window| window.caption.clip = now);
-            drop(recorded);
-        })
-        .detach();
-    }
-
     pub(super) fn sync_caption(&mut self) {
         let hwnd = self.hwnd.0;
-        self.sync_top_clip();
         self.caption.set_appearance(self.appearance);
         // SAFETY: called only while WindowInner owns a live parent HWND.
         let h = unsafe { height(hwnd) };
@@ -652,32 +459,7 @@ impl WindowInner {
             ClientToScreen(hwnd, &mut origin);
             let left = origin.x - outer.left;
             let dpi = GetDpiForWindow(hwnd).max(96);
-            let mut buttons = RECT::default();
-            let hr = DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CAPTION_BUTTON_BOUNDS,
-                &mut buttons as *mut _ as _,
-                std::mem::size_of::<RECT>() as u32,
-            );
-            let native_reserve = (hr >= 0)
-                .then(|| {
-                    layout::native_button_reserve(
-                        outer.right - outer.left,
-                        left,
-                        client.right,
-                        GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
-                            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi),
-                        buttons.left,
-                        buttons.right,
-                    )
-                })
-                .flatten();
-            let right = layout::caption_width(
-                client.right,
-                dpi,
-                native_reserve,
-                &mut self.caption.button_reserve,
-            );
+            let right = client.right;
             let geometry = CaptionGeometry {
                 window_width: outer.right - outer.left,
                 client_left: left,
@@ -688,11 +470,6 @@ impl WindowInner {
             };
             let repaint = self.caption.geometry.as_ref() != Some(&geometry);
             self.caption.geometry = Some(geometry);
-            // Publish ownership before SetWindowPos can synchronously repaint the parent.
-            if SetPropA(hwnd, LABEL_WIDTH.as_ptr().cast(), right as usize as _) == FALSE {
-                self.caption_failed();
-                return;
-            }
             let mut current = RECT::default();
             GetClientRect(self.caption.child, &mut current);
             let mut placed = RECT::default();
