@@ -12,6 +12,45 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
+### v0.0.49-alpha — 2026-12-06
+
+#### Changed
+
+* Closing a tab no longer ends every process that was started in it: the
+  tab's shell is ended, and programs it started that keep running on their
+  own (servers, editors, background jobs) are left alone. The run-file key
+  `close_kills_tree: true` (for the whole layout, or per tab) brings back the
+  old behaviour, and entry 3 of the F4 menu, "Closing the tab ends all its
+  processes", switches it for the current tab. The choice holds even if
+  OnlyTerm itself crashes. It does not apply to elevated (`admin: true`) tabs
+  or to `per_tab_process_isolation`; a warning is logged.
+* The window draws its own minimize, maximize/restore and close buttons
+  (Windows 10 look, red close on hover) instead of borrowing those of the
+  system frame. Snap layouts and accessibility tools still see them as caption
+  buttons.
+* `serde_yaml`, which is no longer maintained, is replaced with `serde-saphyr`
+  for reading base16 color schemes.
+* Dependencies with security advisories or yanked versions moved to fixed
+  versions: anyhow, tokio, memmap2, lru, heapless, h2, url, crossbeam-epoch,
+  quick-xml (through plist), ktav 0.8.1, async-executor, chacha20,
+  pin-project-lite and spin.
+
+#### Fixed
+
+* On a maximized window the caption buttons could turn into small boxed
+  classic buttons with a light-blue block beside them and a dark strip, and
+  the breakage came back after switching windows. A maximized window now keeps
+  its invisible top border out of its client area, as native windows do.
+* The D3D12 exception handler was never unregistered (it was removed by the
+  wrong handle), and the D3D12 debug messages were all dropped because their
+  text was read from the wrong place.
+* Kitty images sent through Windows shared memory are copied without treating
+  memory that another process may write as a Rust slice, and mapped system font
+  files are held open against writers while they are mapped.
+* `sync-color-schemes` fetches only over https from the hosts its sources
+  name, limits redirects, body sizes and what a tarball may unpack, and reports
+  the base16 sources that failed instead of dropping them silently.
+
 ### v0.0.48-alpha — 2026-12-02
 
 #### Fixed
