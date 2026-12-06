@@ -348,8 +348,16 @@ mod tests {
                 (rect.left, rect.top, rect.right, rect.bottom),
                 (0, 8, 320, 200)
             );
+            assert!(
+                super::super::set_frame_policy(hwnd, true),
+                "DWM accepts the policy for a window with a region"
+            );
             assert!(super::super::apply_top_clip(hwnd, None));
             assert_eq!(GetWindowRgnBox(hwnd, &mut rect), 0, "region removed");
+            assert!(
+                super::super::set_frame_policy(hwnd, false),
+                "DWM accepts the choice going back to the window style"
+            );
         }
     }
 

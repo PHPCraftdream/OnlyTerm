@@ -81,6 +81,18 @@ pub(super) fn top_clip(width: i32, height: i32, top: i32) -> Option<(i32, i32, i
     (top > 0 && width > 0 && height > top).then_some((top, width, height))
 }
 
+/// The DWM non-client rendering policy for a window that has (`true`) or has
+/// not a region: with a region DWM falls back to the classic frame unless it
+/// is forced to keep its own.
+pub(super) fn frame_policy(clipped: bool) -> u32 {
+    use winapi::um::dwmapi::{DWMNCRP_ENABLED, DWMNCRP_USEWINDOWSTYLE};
+    if clipped {
+        DWMNCRP_ENABLED
+    } else {
+        DWMNCRP_USEWINDOWSTYLE
+    }
+}
+
 /// A window region: `(top, width, height)`, see `top_clip`.
 pub(super) type Clip = (i32, i32, i32);
 
@@ -214,6 +226,12 @@ mod tests {
             ClipStep::Apply(Some((8, 1500, 900)))
         );
         assert_eq!(clip_step(Some(None), Some(clip)), ClipStep::Apply(None));
+    }
+
+    #[test]
+    fn a_clipped_window_keeps_the_dwm_frame_and_an_unclipped_one_follows_its_style() {
+        assert_eq!(frame_policy(true), 2, "DWMNCRP_ENABLED");
+        assert_eq!(frame_policy(false), 0, "DWMNCRP_USEWINDOWSTYLE");
     }
 
     #[test]
