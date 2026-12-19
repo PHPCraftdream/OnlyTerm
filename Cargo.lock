@@ -3658,6 +3658,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "onlyterm-input-probe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "onlyterm-config",
+ "onlyterm-term",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "winapi",
+]
+
+[[package]]
 name = "onlyterm-input-types"
 version = "0.1.0"
 dependencies = [

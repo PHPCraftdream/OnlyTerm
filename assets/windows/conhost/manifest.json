@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "package": {
+    "id": "Microsoft.Windows.Console.ConPTY",
+    "version": "1.25.261109001",
+    "source": "https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY/1.25.261109001",
+    "package_sha512_base64": "wA6Fbai2mUlsF2J+pmtWEoRTHiAisIGobFxJ9u4r9XFEug9JnOn0zucPLIb/ez93Jm4JUXr8pj+XAswWZpzLXg==",
+    "published": "2026-11-11",
+    "license": "MIT",
+    "project": "https://github.com/microsoft/terminal",
+    "minimum_windows": "10.0.17763.0"
+  },
+  "signature": {
+    "subject": "CN=Microsoft Corporation",
+    "chain": [
+      "CN=Microsoft Corporation",
+      "CN=Microsoft Code Signing PCA 2024",
+      "CN=Microsoft Root Certificate Authority 2011"
+    ]
+  },
+  "files": {
+    "conpty.dll": {
+      "package_path": "runtimes/win-x64/native/conpty.dll",
+      "architecture": "x64",
+      "file_version": "1.25.2611.09001",
+      "size": 119608,
+      "sha256": "E971856F89748DC3B458125E9AFDD79B5E9574A7C937676116D3CBBD3B71F492"
+    },
+    "OpenConsole.exe": {
+      "package_path": "build/native/runtimes/x64/OpenConsole.exe",
+      "architecture": "x64",
+      "file_version": "1.25.2611.09001",
+      "size": 1089336,
+      "sha256": "B17E48B07EF153B420F0A6E178BACD31FB4C3390E21AE746586213FC0719A775"
+    }
+  }
+}

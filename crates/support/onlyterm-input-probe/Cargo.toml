@@ -1,0 +1,32 @@
+[package]
+name = "onlyterm-input-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Test stand, not shipped: a real ConPTY, the OnlyTerm terminal model and a receiver that negotiates console input like Codex does"
+
+[dependencies]
+anyhow.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[target."cfg(windows)".dependencies]
+onlyterm-config.workspace = true
+onlyterm-term.workspace = true
+portable-pty.workspace = true
+sha2.workspace = true
+winapi = { workspace = true, features = [
+    "consoleapi",
+    "fileapi",
+    "handleapi",
+    "libloaderapi",
+    "processthreadsapi",
+    "synchapi",
+    "tlhelp32",
+    "winbase",
+    "wincon",
+    "winnt",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
