@@ -12,7 +12,7 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
-### Unreleased
+### v0.0.50-alpha — 2026-12-19
 
 #### Fixed
 
