@@ -1,0 +1,54 @@
+# Codex CLI под Windows: при вставке остаются пустые строки
+
+**Состояние на 17 декабря 2026 года.** Исследована ветка `main`, `3ab712c1d` (OnlyTerm `0.0.49-alpha`). Это отчёт о причине, а не сообщение о выпущенном исправлении. [Порядок работ, Dev API, критерии приёмки и откат](../plans/2026-12-17-conpty-paste-dev-api.md). Все пути в тексте — от корня репозитория, номера строк — на указанной базе.
+
+## Вывод и границы доказательства
+
+Наиболее убедительное объяснение — несовместимость старого `OpenConsole.exe` из комплекта OnlyTerm с новым Windows-вводом Codex. Старый хост повторно кодирует печатный текст в сообщения о клавишах **внутри буквальных границ вставки**. Декодер Codex в этом режиме восстанавливает некоторые пробельные символы, но не буквы. Следом редактор удаляет оставшиеся служебные последовательности. Именно поэтому геометрия строк сохраняется, а содержимое исчезает. Microsoft уже исправила этот путь. Первое изменение-кандидат — обновить **пару** компонентов, не менять протокол OnlyTerm под имя приложения.
+
+| Источник | Что известно | Чего он не доказывает |
+|---|---|---|
+| Наблюдение пользователя | `Ctrl+V` и `Shift+Insert` в Codex дают столько же строк, сколько в исходнике. Ручной `X` появляется в начале последней строки. Раскладка не влияет. Из другого OnlyTerm тот же текст нормально вставляется в Блокнот, другие программы и Claude Code в OnlyTerm. | Точную дату регрессии, активные режимы и загруженный хост. Наличие завершающего переноса может влиять на позицию `X`. |
+| Предоставленное исследование | Стенд эмулировал ответы OnlyTerm и ввод Codex 0.178. На комплектной сборке буквы `abc` пришли записями, на двух вариантах 1.25 — текстом, переносы — записями. Источники новых файлов: Windows Terminal 1.25.3131 и NuGet 1.25.261109001. Автор сообщил о подписях Microsoft. | В этом дереве не найдены исходники и сырые результаты именно этого стенда. Это не независимо повторённый эксперимент. Версия Windows Terminal не идентифицирует его DLL. |
+| Собственная проверка только чтением | Проверены код OnlyTerm, метаданные и SHA-256 файлов, история исправления Microsoft, тег Codex `rust-v0.178.0`, закреплённый форк crossterm и индекс NuGet. Механизм согласуется со стендом. | Не запускались стенд, Codex или OnlyTerm. Не проверены локальная версия Codex в проблемной сессии, подписи новых файлов, загруженная в ней пара или поведение после обновления. |
+
+**Критерий опровержения:** если в точном воспроизведении старый хост уже отдаёт печатные символы буквально, либо декодер сохраняет их, нельзя считать причиной именно эту цепочку. Проверить фактически выбранный хост, завершение согласования, представление маркеров, вход редактора и отрисовку. Не менять ожидаемый результат теста ради зелёного CI.
+
+## Путь в OnlyTerm
+
+| Этап | Где смотреть | Что проверить |
+|---|---|---|
+| Привязки | `crates/apps/onlyterm-gui/src/commands/commands/derive/clipboard_window.rs:5,63`, `crates/apps/onlyterm-gui/src/window/termwindow/input/actions/key_assignment.rs:407` | `Shift+Insert` → PrimarySelection, `Ctrl+V` → Clipboard; далее `PasteFrom`. |
+| Получение текста | `crates/graphics/window/src/os/windows/window/ops.rs:420`, `crates/apps/onlyterm-gui/src/window/termwindow/input/clipboard.rs:46` | В Windows общий буфер, CRLF → LF. GUI асинхронно ищет исходную панель или overlay. Ошибки чтения и `send_paste` сейчас не показываются. Это отдельный недостаток, а не объяснение сохранённых строк. |
+| Панель | `crates/session/mux/src/model/localpane/pane_impl.rs:615`, `crates/session/onlyterm-client/src/pane/clientpane.rs:383`, `crates/session/onlyterm-mux-server-impl/src/sessionhandler/mod.rs:400` | Локальная панель без tmux вызывает терминал. Удалённая делает предсказание и отправляет `SendPaste` асинхронно. Предсказанный экран не доказывает доставку. Не смешивать тест обычной панели с tmux/overlay. |
+| Кодирование | `crates/terminal/term/src/terminal/terminalstate/input/paste.rs:23–59`, `crates/terminal/term/src/config/mod.rs:27` | В режиме 2004: `ESC[200~` + текст без вложенных маркеров + `ESC[201~`. `NewlineCanon::None` сохраняет уже полученный LF. Вне режима — политика конфигурации. Это не путь кодирования физических клавиш. |
+| Состояние | `crates/terminal/term/src/terminal/terminalstate/csi/mode.rs:71–86,286–292` | Установка, сброс и запрос режимов 9001 и 2004. Различать «поддерживается», «включено» и «приложение действительно получило ответ». |
+| Очередь | `crates/session/mux/src/model/domain/writer_wrapper.rs:8,89–118,140–181` | Лимит 8 МиБ, исключение для одной записи в пустую очередь. `write_all` в обёртке означает постановку в очередь, не чтение приложением. Ошибка последующего `flush` не доказывает, что данные не ушли. |
+| Хост | `crates/platform/pty/src/win/pseudocon.rs:58–96,219–251`, `crates/platform/pty/src/win/conpty.rs:227` | Предпочтение комплектного хоста, возможен системный fallback. Флаги `INHERIT_CURSOR`, `RESIZE_QUIRK`, `WIN32_INPUT_MODE`. Проверять реальную пару и дескрипторы, а не только файлы в Git. |
+
+## Цепочка потери символов
+
+1. [Изменение Codex от 3 декабря 2026, PR #65367](https://github.com/openai/codex/pull/65367) добавило согласование вставки на Windows. [В теге 0.178.0](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/tui/src/tui/windows_console.rs#L95-L128) при успешной проверке включается отчётность Win32 и устанавливается `ENABLE_VIRTUAL_TERMINAL_INPUT` на консольном входе. При неудаче возможен прежний режим. Этот Windows-флаг не равен DECSET 9001 и не наблюдается напрямую из состояния терминала.
+2. [Cargo.toml Codex](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/Cargo.toml) фиксирует `openai-oss-forks/crossterm` на `dba8a0c326f197ff20ad2653cbecd736eb8374d0`. [Проверка режимов](https://github.com/openai-oss-forks/crossterm/blob/dba8a0c326f197ff20ad2653cbecd736eb8374d0/src/event/sys/windows/vt_input.rs#L62-L70) принимает для 2004 ответы 1 или 3, для 9001 — 1 или 2. Нельзя просто считать оба всегда включёнными.
+3. До [исправления Microsoft #19083](https://github.com/microsoft/terminal/pull/19083) `InteractDispatch::WriteString` вызывал `CharToKeyEvents` и `WriteInput` и для VT. При Win32 reporting [TerminalInput::HandleKey](https://github.com/microsoft/terminal/blob/b947d1a8be93/src/terminal/input/terminalInput.cpp#L114-L122) переводил события в `CSI Vk;Sc;Uc;Kd;Cs;Rc _` (без пробела перед `_`). Маркеры могут пройти иным путём. Не путать консольный `INPUT_RECORD` и текстовую CSI-последовательность, сериализующую поля события.
+4. [VtInput::push_wire_unit](https://github.com/openai-oss-forks/crossterm/blob/dba8a0c326f197ff20ad2653cbecd736eb8374d0/src/event/sys/windows/vt_input.rs#L89-L152) различает полностью сериализованный ввод и буквальный маркер начала. После **буквального** `ESC[200~` отчёты внутри текста не декодируются как обычные клавиши. Исключение [finish_whitespace_pair](https://github.com/openai-oss-forks/crossterm/blob/dba8a0c326f197ff20ad2653cbecd736eb8374d0/src/event/sys/windows/win32_report.rs#L49-L80): совпадающая пара нажатия/отпускания с повтором 1 и `u_char` 9, 10 или 13 → HT, LF или CR. Это не универсальное восстановление всех записей.
+5. [Редактор Codex](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/tui/src/bottom_pane/chat_composer/paste_input.rs) нормализует CRLF/CR в LF и вызывает `sanitize_user_text`. Это [псевдоним](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/tui/src/history_cell/messages.rs#L14) для [sanitize_terminal_text](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/utils/cli/src/terminal_text.rs#L5-L25). Очистка удаляет CSI до первого символа из `@..=~`, включая `_`. Переводы строк и табуляция остаются. Не отключать очистку.
+6. Для `ABC\nDEF\nGHI` **без завершающего переноса** ожидаемый дефект — `\n\n`, а не три добавленных LF. После ввода `X` остаётся `\n\nX`. Для `abc` ожидается пустое содержимое. Это объясняет симптом без гипотезы о скрытом цвете текста. Блокнот получает Unicode напрямую; другой консольный клиент может использовать иной путь ввода. Их успех не проверяет смешанный режим Codex.
+
+## Какая версия исправляет механизм
+
+- [Исходный патч Microsoft](https://github.com/microsoft/terminal/commit/97f0a06fbe0d01521c14e7b1461faea2e5a83d5a), [перенос в 1.22 от 2 июля 2025](https://github.com/microsoft/terminal/commit/0512af571b9ddda14245a2f47e4c6d73fa37e115), [поправка переноса](https://github.com/microsoft/terminal/commit/62445ae3d02979a9289b5894043df7ac95103f0c). При VT Input теперь вызывается `inputBuffer->WriteString(string)` без повторного превращения в клавиши. [Ветка 1.25](https://github.com/microsoft/terminal/blob/release-1.25/src/terminal/adapter/InteractDispatch.cpp) содержит исправление. Текущий конец `release-1.22` **уже исправлен** и не соответствует февральскому бинарнику. Нельзя объявлять неисправной всю серию 1.22.
+- Сборка-кандидат: [Microsoft.Windows.Console.ConPTY 1.25.261109001](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY/1.25.261109001). На дату проверки это последняя стабильная версия в [индексе NuGet](https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/index.json); `1.26.*-preview` не предлагалась. Заявленный минимум Windows — 10.0.17763.0. Версию не выбирать динамически. Состояние ветки исходников не заменяет проверку конкретного пакета.
+- На базе исследования файлы в `assets/windows/conhost/` и `target/dev-install/` совпадали побайтно по SHA-256. Это **старые** контрольные суммы, не эталон новых файлов:
+
+| Файл | ProductVersion | SHA-256 |
+|---|---|---|
+| `conpty.dll` | `1.22.250204002` | `375BFB0479B6C53836AB307E3F9FD17BEDBD733F2E9690943D0F12E72FB80777` |
+| `OpenConsole.exe` | `1.22.250204002` | `55B18996761C88C351820E82508E05AB0EC2194AEEAD20724FDFAEEDEC076EF4` |
+
+## Что не менять по результатам этого расследования
+
+- Не подменять `Ctrl+V` отправкой самого сочетания, не синтезировать посимвольный набор, не вводить задержки, специальные правила `codex.exe`, отключение 2004/9001 или повторную отправку. Не декодировать произвольные CSI из буфера как команды.
+- [Windows Terminal](https://github.com/microsoft/terminal/blob/main/src/cascadia/TerminalControl/ControlCore.cpp#L1591-L1601) применяет [FilterStringForPaste](https://github.com/microsoft/terminal/blob/main/src/types/utils.cpp) с нормализацией к CR и фильтрацией контролов. Отличие OnlyTerm реально, но не объясняет исчезновение однострочного `abc`. Не менять политику переносов одновременно с заменой хоста.
+- Не затрагивать исправления `3f1cfb356` и `b67956671` для клавиатурных сочетаний. См. [предыдущее расследование](../codex-cyrillic-ctrl-chords-fix.md). Вставка изображения по Alt+V — [отдельная проблема](../codex-alt-v-image-paste-layout.md).
+- Ошибки доставки, лишние копии `defang_paste`, унификация нормализации и порядок асинхронных событий — отдельные задачи после доказательства исправления. Не смешивать с заменой зависимости.

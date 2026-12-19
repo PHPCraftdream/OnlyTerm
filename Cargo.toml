@@ -33,6 +33,7 @@ members = [
   "crates/support/env-bootstrap",
   "crates/support/lfucache",
   "crates/support/onlyterm-blob-leases",
+  "crates/support/onlyterm-input-probe",
   "crates/support/onlyterm-metrics",
   "crates/support/onlyterm-version",
   "crates/support/promise",

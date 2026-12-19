@@ -12,6 +12,25 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
+### v0.0.50-alpha — 2026-12-19
+
+#### Changed
+
+* `serde_json` moved from 1.0.150 to 1.0.157 (RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659).
+
+#### Fixed
+
+* Pasting into Codex CLI 0.178 (and other programs that ask the console for
+  Win32 input together with virtual-terminal input) kept only the line ends of
+  the text: `abc` pasted as nothing, three lines as two empty ones. The bundled
+  console host (`conpty.dll`, `OpenConsole.exe`) turned every pasted character
+  into a key report that the program then discarded. Updated the pair from
+  1.22.250204002 to 1.25.261109001 (Microsoft.Windows.Console.ConPTY, signed by
+  Microsoft). The old and new pair are compared by a test stand
+  (`crates/support/onlyterm-input-probe`), and the pair is now described by
+  `assets/windows/conhost/manifest.json`.
+
 ### v0.0.49-alpha — 2026-12-06
 
 #### Changed
