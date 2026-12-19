@@ -14,6 +14,11 @@ Releases are named using the date, time and git commit hash.
 
 ### v0.0.50-alpha — 2026-12-19
 
+#### Changed
+
+* `serde_json` moved from 1.0.150 to 1.0.157 (RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659).
+
 #### Fixed
 
 * Pasting into Codex CLI 0.178 (and other programs that ask the console for
