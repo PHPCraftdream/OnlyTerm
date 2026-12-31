@@ -876,10 +876,12 @@ fn update_next_frame_time(storage: &mut Option<Instant>, next_due: Option<Instan
 }
 
 /// Whether `disable_bidi_for_processes_named` currently suppresses bidi for
-/// `pane`, based on its *live* foreground process (re-derived here rather
-/// than cached anywhere in this module -- the underlying
-/// `get_foreground_process_name` call already has its own short-lived
-/// cache, see `CachePolicy::AllowStale`). Callers that use this to decide
+/// `pane`, based on its *live* process tree (re-derived here rather than
+/// cached anywhere in this module -- the pane has its own short-lived
+/// cache, see `CachePolicy::AllowStale`). The whole tree is searched, not just
+/// the youngest process: Claude Code already writes RTL text in visual order,
+/// and while its MCP servers or tool shells were the youngest, bidi was applied
+/// a second time and turned the words back around. Callers that use this to decide
 /// whether to reorder a line must also fold the result into any cache key
 /// covering that decision (see `LineQuadCacheKey::bidi_process_override`),
 /// since the same line content can need different treatment as the
@@ -894,17 +896,10 @@ fn bidi_disabled_by_foreground_process(
     let Some(pane) = pane else {
         return false;
     };
-    let Some(proc_name) = pane.get_foreground_process_name(CachePolicy::AllowStale) else {
-        return false;
-    };
-    let basename = std::path::Path::new(&proc_name)
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or(proc_name);
-    config
-        .disable_bidi_for_processes_named
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(&basename))
+    pane.is_console_program_running(
+        &config.disable_bidi_for_processes_named,
+        CachePolicy::AllowStale,
+    )
 }
 
 fn same_hyperlink(a: Option<&Arc<Hyperlink>>, b: Option<&Arc<Hyperlink>>) -> bool {

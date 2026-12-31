@@ -827,6 +827,11 @@ impl Pane for LocalPane {
         self.process_tree_exe_names(policy)
     }
 
+    fn is_console_program_running(&self, names: &[String], policy: CachePolicy) -> bool {
+        self.divine_process_list(policy)
+            .is_some_and(|info| process::process_info::console_tree_contains(&info.root, names))
+    }
+
     fn can_close_without_prompting(&self, _reason: CloseReason) -> bool {
         self.process_tree_allows_close()
     }

@@ -472,6 +472,16 @@ pub trait Pane: Downcast + Send + Sync {
         None
     }
 
+    /// Whether any console process in this pane's tree has one of these
+    /// executable base names (compared case-insensitively).
+    ///
+    /// Answers from the same cache as `get_foreground_process_name`, so it is
+    /// cheap enough for the paint path, but is not fooled by a younger helper
+    /// (an MCP server, a tool's shell) started by the named program.
+    fn is_console_program_running(&self, _names: &[String], _policy: CachePolicy) -> bool {
+        false
+    }
+
     fn tty_name(&self) -> Option<String> {
         None
     }

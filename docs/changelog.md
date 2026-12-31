@@ -12,6 +12,17 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
+### v0.0.51-alpha — 2026-12-31
+
+#### Fixed
+
+* Hebrew and other right-to-left words in Claude Code came out backwards
+  whenever a process it had started (an MCP server, a tool's shell) was
+  running. Claude Code orders such text itself, and OnlyTerm, no longer
+  recognizing it, ordered the text a second time.
+  `disable_bidi_for_processes_named` now matches any console process in the
+  pane instead of only the youngest one, also in copy mode and quick select.
+
 ### v0.0.50-alpha — 2026-12-19
 
 #### Changed
