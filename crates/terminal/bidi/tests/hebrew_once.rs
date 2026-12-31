@@ -14,9 +14,9 @@ fn visual(text: &str) -> String {
 
 #[test]
 fn second_pass_turns_hebrew_words_back_around() {
-    let logical = "№57 \u{5d0}\u{5d5}\u{5dd} — 1-я";
+    let logical = "Юпитер — №30 \u{5d0}\u{5d5}\u{5dd} — 1-я";
     let once = visual(logical);
-    assert_eq!(once, "№57 1 — \u{5dd}\u{5d5}\u{5d0}-я");
+    assert_eq!(once, "Юпитер — №30 1 — \u{5dd}\u{5d5}\u{5d0}-я");
     // What the screen showed: the number has moved, the letters are backwards.
-    assert_eq!(visual(&once), "№57 1 — \u{5d0}\u{5d5}\u{5dd}-я");
+    assert_eq!(visual(&once), "Юпитер — №30 1 — \u{5d0}\u{5d5}\u{5dd}-я");
 }
