@@ -360,6 +360,10 @@ impl Pane for QuickSelectOverlay {
         self.delegate.get_current_working_dir(policy)
     }
 
+    fn is_console_program_running(&self, names: &[String], policy: CachePolicy) -> bool {
+        self.delegate.is_console_program_running(names, policy)
+    }
+
     fn get_cursor_position(&self) -> StableCursorPosition {
         // move to the search box
         let renderer = self.renderer.lock();

@@ -761,10 +761,10 @@ pub struct Config {
     #[dynamic(default = "default_bidi_direction")]
     pub bidi_direction: ParagraphDirectionHint,
 
-    /// Panes whose foreground process is one of these names never have bidi
-    /// reordering applied, even when `bidi_enabled` is true. Matched against
-    /// the foreground process's executable basename (case-insensitively),
-    /// re-checked live as the foreground process changes.
+    /// Panes running one of these programs never have bidi reordering
+    /// applied, even when `bidi_enabled` is true. Matched against the
+    /// executable basename (case-insensitively) of every console process in
+    /// the pane, re-checked live as processes start and exit.
     ///
     /// This exists for TUI applications (like Claude Code) that lay out and
     /// position their own text -- they assume the terminal shows exactly the

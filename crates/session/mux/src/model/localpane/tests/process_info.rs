@@ -357,3 +357,76 @@ fn current_working_dir_tracks_root_process_not_foreground_pick() {
          currently wins the foreground pick"
     );
 }
+
+fn console_process(
+    pid: u32,
+    exe: &str,
+    console: u64,
+    children: Vec<LocalProcessInfo>,
+) -> LocalProcessInfo {
+    #[cfg(not(windows))]
+    let _ = console;
+    LocalProcessInfo {
+        pid,
+        ppid: 0,
+        name: exe.into(),
+        executable: std::path::Path::new("bin").join(exe),
+        argv: vec![],
+        cwd: std::path::PathBuf::new(),
+        status: onlyterm_procinfo::LocalProcessStatus::Run,
+        start_time: pid.into(),
+        #[cfg(windows)]
+        console,
+        children: children.into_iter().map(|c| (c.pid, c)).collect(),
+    }
+}
+
+fn pane_with_processes(root: LocalProcessInfo, foreground: LocalProcessInfo) -> Arc<LocalPane> {
+    let pane = make_pane_with_real_pid();
+    *pane.proc_list.lock() = Some(CachedProcInfo {
+        root,
+        foreground,
+        updated: Instant::now(),
+        updating: false,
+        #[cfg(windows)]
+        activity: super::super::process_activity::ActivityState::new(Instant::now()),
+    });
+    pane
+}
+
+/// Hebrew in Claude Code came out backwards: an MCP server it had started was
+/// the youngest process, `claude.exe` was no longer recognized, and bidi was
+/// applied to text that was already in visual order.
+#[test]
+fn console_program_is_found_behind_its_younger_helpers() {
+    let node = console_process(4, "node.exe", 1, vec![]);
+    let bash = console_process(3, "bash.exe", 1, vec![node.clone()]);
+    let claude = console_process(2, "Claude.exe", 1, vec![bash]);
+    let pane = pane_with_processes(console_process(1, "cmd.exe", 1, vec![claude]), node);
+
+    let foreground = pane
+        .get_foreground_process_name(CachePolicy::AllowStale)
+        .unwrap();
+    assert!(foreground.ends_with("node.exe"), "{foreground}");
+    assert!(pane.is_console_program_running(&["claude.exe".into()], CachePolicy::AllowStale));
+    assert!(!pane.is_console_program_running(&["codex.exe".into()], CachePolicy::AllowStale));
+    assert!(!pane.is_console_program_running(&[], CachePolicy::AllowStale));
+}
+
+#[test]
+fn console_program_is_not_reported_once_it_has_exited() {
+    let shell = console_process(1, "cmd.exe", 1, vec![]);
+    let pane = pane_with_processes(shell.clone(), shell);
+    assert!(!pane.is_console_program_running(&["claude.exe".into()], CachePolicy::AllowStale));
+}
+
+/// A window started from the shell may host the program in a pane of its own.
+#[cfg(windows)]
+#[test]
+fn console_program_inside_a_detached_window_does_not_count() {
+    let claude = console_process(3, "claude.exe", 1, vec![]);
+    let window = console_process(2, "onlyterm-gui.exe", 0, vec![claude]);
+    let shell = console_process(1, "cmd.exe", 1, vec![window]);
+    let pane = pane_with_processes(shell.clone(), shell);
+    assert!(!pane.is_console_program_running(&["claude.exe".into()], CachePolicy::AllowStale));
+}

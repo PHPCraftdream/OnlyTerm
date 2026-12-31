@@ -1,6 +1,33 @@
 //! Process discovery for keyboard compatibility and cached title/cwd queries.
 use super::*;
 
+/// Whether `root`'s tree contains one of `names`. Children without a console
+/// are skipped with their subtrees: they cannot draw in this pane.
+pub(in crate::model::localpane) fn console_tree_contains(
+    root: &LocalProcessInfo,
+    names: &[String],
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(proc) = stack.pop() {
+        let exe = proc
+            .executable
+            .file_name()
+            .map(|exe| exe.to_string_lossy())
+            .unwrap_or_else(|| proc.name.as_str().into());
+        if names.iter().any(|name| name.eq_ignore_ascii_case(&exe)) {
+            return true;
+        }
+        for child in proc.children.values() {
+            #[cfg(windows)]
+            if child.console == 0 {
+                continue;
+            }
+            stack.push(child);
+        }
+    }
+    false
+}
+
 impl LocalPane {
     pub(in crate::model::localpane) fn process_tree_exe_names(
         &self,

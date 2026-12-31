@@ -378,6 +378,10 @@ impl Pane for CopyOverlay {
         self.delegate.get_current_working_dir(policy)
     }
 
+    fn is_console_program_running(&self, names: &[String], policy: CachePolicy) -> bool {
+        self.delegate.is_console_program_running(names, policy)
+    }
+
     fn get_cursor_position(&self) -> StableCursorPosition {
         let renderer = self.render.lock();
         if renderer.editing_search {
