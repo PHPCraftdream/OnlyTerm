@@ -120,6 +120,14 @@ unsafe fn do_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> 
             mouse_button(hwnd, msg, wparam, lparam)
         }
         WM_DROPFILES => drop_files(hwnd, msg, wparam, lparam),
+        WM_CLIPBOARDUPDATE => {
+            let inner = rc_from_hwnd(hwnd)?;
+            inner
+                .borrow_mut()
+                .events
+                .dispatch(WindowEvent::ClipboardChanged);
+            Some(0)
+        }
         WM_ERASEBKGND => wm_erasebkgnd(hwnd, msg, wparam, lparam),
         WM_TIMER => wm_timer(hwnd, msg, wparam, lparam),
         WM_CLOSE => {

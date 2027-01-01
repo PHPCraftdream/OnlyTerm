@@ -181,6 +181,7 @@ impl TermWindow {
             current_mouse_buttons: vec![],
             current_mouse_capture: None,
             last_mouse_click: None,
+            last_pane_input: None,
             current_highlight: None,
             quad_generation: 0,
             shape_generation: 0,

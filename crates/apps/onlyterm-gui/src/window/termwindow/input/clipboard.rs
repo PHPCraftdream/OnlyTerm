@@ -1,9 +1,13 @@
+use crate::termwindow::render::bidi_disabled_by_foreground_process;
+use crate::termwindow::visual_order::{copied_in_reading_order, is_rtl};
 use crate::termwindow::TermWindowNotif;
 use crate::TermWindow;
 use onlyterm_config::keyassignment::{ClipboardCopyDestination, ClipboardPasteSource};
-use onlyterm_mux::pane::Pane;
+use onlyterm_mux::pane::{Pane, PaneId};
 use onlyterm_mux::Mux;
+use onlyterm_term::StableRowIndex;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use window::{Clipboard, WindowOps};
 
 /// The buffers that a copy goes to. Where there is no separate primary
@@ -23,7 +27,53 @@ fn clipboards_for(
     }
 }
 
+/// How long after the last input a clipboard change may still be the answer to
+/// it: Claude Code starts PowerShell to fill the clipboard, which can be slow.
+const PROGRAM_COPY_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl TermWindow {
+    pub(super) fn note_pane_input(&mut self, pane_id: PaneId) {
+        self.last_pane_input = Some((pane_id, Instant::now()));
+    }
+
+    /// In its full-screen mode Claude Code has a selection of its own and fills
+    /// the clipboard itself, with right-to-left text the way it looks on
+    /// screen. Puts such text back into reading order.
+    pub(super) fn clipboard_changed(&mut self, window: &::window::Window) {
+        let Some((pane_id, when)) = self.last_pane_input else {
+            return;
+        };
+        if when.elapsed() > PROGRAM_COPY_TIMEOUT {
+            return;
+        }
+        let Some(pane) = Mux::get().get_pane(pane_id) else {
+            return;
+        };
+        if !bidi_disabled_by_foreground_process(Some(&pane), &self.config) {
+            return;
+        }
+        let window = window.clone();
+        let future = window.get_clipboard(Clipboard::Clipboard);
+        onlyterm_promise::spawn::spawn(async move {
+            let Ok(text) = future.await else {
+                return;
+            };
+            if !text.chars().any(is_rtl) {
+                return;
+            }
+            window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
+                let dims = pane.get_dimensions();
+                let top = myself.get_viewport(pane_id).unwrap_or(dims.physical_top);
+                let (_, rows) = pane.get_lines(top..top + dims.viewport_rows as StableRowIndex);
+                if let Some(text) = copied_in_reading_order(&text, &rows) {
+                    log::debug!("put text copied by the program into reading order");
+                    myself.copy_to_clipboard(ClipboardCopyDestination::Clipboard, text);
+                }
+            })));
+        })
+        .detach();
+    }
+
     pub fn copy_to_clipboard(&self, clipboard: ClipboardCopyDestination, text: String) {
         let window = self.window.as_ref().unwrap();
         let targets = clipboards_for(clipboard, !cfg!(windows));

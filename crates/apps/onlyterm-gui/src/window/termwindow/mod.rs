@@ -481,6 +481,9 @@ pub struct TermWindow {
     /// Keeps track of double and triple clicks
     last_mouse_click: Option<LastMouseClick>,
 
+    /// The pane that last got a key press or a mouse button release, and when
+    last_pane_input: Option<(PaneId, Instant)>,
+
     /// The URL over which we are currently hovering
     current_highlight: Option<Arc<Hyperlink>>,
 

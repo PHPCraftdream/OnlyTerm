@@ -198,6 +198,9 @@ pub enum WindowEvent {
     DroppedString(String),
 
     AdviseModifiersLedStatus(Modifiers, KeyboardLedStatus),
+
+    /// Some program, possibly this one, changed the clipboard
+    ClipboardChanged,
 }
 
 type WindowEventHandler = Box<dyn FnMut(WindowEvent, &Window)>;
