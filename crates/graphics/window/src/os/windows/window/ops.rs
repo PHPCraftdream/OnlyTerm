@@ -187,6 +187,21 @@ impl Window {
     }
 }
 
+/// Only one program at a time can have the clipboard open, and right after a
+/// copy others often do. Waits for it up to 100 ms.
+fn retry_busy_clipboard<T>(access: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    const ACCESS_DENIED: i32 = 5;
+    for _ in 0..10 {
+        match access() {
+            Err(err) if err.raw_os_error() == Some(ACCESS_DENIED) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    access()
+}
+
 #[async_trait(?Send)]
 impl WindowOps for Window {
     fn notify<T: Any + Send + Sync>(&self, t: T)
@@ -419,14 +434,16 @@ impl WindowOps for Window {
 
     fn get_clipboard(&self, _clipboard: Clipboard) -> Future<String> {
         Future::result(
-            clipboard_win::get_clipboard_string()
+            retry_busy_clipboard(clipboard_win::get_clipboard_string)
                 .map(|s| s.replace("\r\n", "\n"))
                 .context("Error getting clipboard"),
         )
     }
 
     fn set_clipboard(&self, _clipboard: Clipboard, text: String) {
-        clipboard_win::set_clipboard_string(&text).ok();
+        if let Err(err) = retry_busy_clipboard(|| clipboard_win::set_clipboard_string(&text)) {
+            log::warn!("Error setting clipboard: {err:#}");
+        }
     }
 
     fn set_window_drag_position(&self, coords: ScreenPoint) {

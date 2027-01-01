@@ -1,7 +1,7 @@
 use crate::overlay::CopyOverlay;
 use crate::selection::{Selection, SelectionCoordinate, SelectionMode, SelectionRange, SelectionX};
 use crate::termwindow::render::bidi_disabled_by_foreground_process;
-use crate::termwindow::visual_order::{is_rtl, reading_order};
+use crate::termwindow::visual_order::{continues_on_next_row, is_rtl, reading_order};
 use ::window::WindowOps;
 use onlyterm_mux::pane::{LogicalLine, Pane, PaneId};
 use onlyterm_term::StableRowIndex;
@@ -60,6 +60,34 @@ fn selected_text(
     }
 
     s
+}
+
+/// Splits lines that only look joined, see `continues_on_next_row`.
+fn split_at_row_ends(lines: Vec<LogicalLine>, cols: usize) -> Vec<LogicalLine> {
+    let mut split: Vec<LogicalLine> = vec![];
+    for line in lines {
+        let mut joined = false;
+        for (idx, mut phys) in line.physical_lines.into_iter().enumerate() {
+            let seqno = phys.current_seqno();
+            let continues = continues_on_next_row(&phys, cols);
+            if !continues {
+                phys.set_last_cell_was_wrapped(false, seqno);
+            }
+            match split.last_mut() {
+                Some(prior) if joined => {
+                    prior.logical.append_line(phys.clone(), seqno);
+                    prior.physical_lines.push(phys);
+                }
+                _ => split.push(LogicalLine {
+                    logical: phys.clone(),
+                    physical_lines: vec![phys],
+                    first_row: line.first_row + idx as StableRowIndex,
+                }),
+            }
+            joined = continues;
+        }
+    }
+    split
 }
 
 /// The selected part of `line` in reading order, or `None` if the line has no
@@ -161,12 +189,16 @@ impl super::TermWindow {
         rectangular: bool,
         visual_order: bool,
     ) -> String {
-        selected_text(
-            &pane.get_logical_lines(sel.rows()),
-            sel,
-            rectangular,
-            visual_order,
-        )
+        let mut lines = pane.get_logical_lines(sel.rows());
+        if visual_order {
+            lines = split_at_row_ends(lines, pane.get_dimensions().cols);
+            let rows = sel.rows();
+            lines.retain(|line| {
+                line.first_row < rows.end
+                    && line.first_row + line.physical_lines.len() as StableRowIndex > rows.start
+            });
+        }
+        selected_text(&lines, sel, rectangular, visual_order)
     }
 
     pub fn clear_selection(&mut self, pane: &Arc<dyn Pane>) {
@@ -407,6 +439,46 @@ mod tests {
         assert_eq!(
             selected_text(&lines, &range((0, 0), (10, 1)), false, true),
             "שלום, חבר!"
+        );
+    }
+
+    /// As reported: ConPTY marked every row as wrapped, so a whole answer was
+    /// taken for one line and copied without line ends.
+    #[test]
+    fn rows_marked_as_wrapped_by_conpty_stay_separate() {
+        let blank = " ".repeat(40);
+        let mut joined = logical(
+            5,
+            &[
+                "● 1. Привет, друг!",
+                &blank,
+                "  !רבח ,םולש ▎",
+                "  ▎ Шалом, хавер!",
+            ],
+        );
+        for row in &mut joined.physical_lines {
+            row.set_last_cell_was_wrapped(true, 2);
+        }
+        let lines = split_at_row_ends(vec![joined], 40);
+        assert_eq!(
+            lines.iter().map(|l| l.first_row).collect::<Vec<_>>(),
+            [5, 6, 7, 8]
+        );
+        assert_eq!(
+            selected_text(&lines, &range((2, 5), (40, 8)), false, true),
+            "1. Привет, друг!\n\n  ▎ שלום, חבר!\n  ▎ Шалом, хавер!"
+        );
+    }
+
+    #[test]
+    fn a_row_full_of_text_stays_joined() {
+        let mut line = logical(0, &["abcdef", "gh"]);
+        line.physical_lines[0].set_last_cell_was_wrapped(true, 2);
+        let lines = split_at_row_ends(vec![line], 6);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            selected_text(&lines, &range((0, 0), (5, 1)), false, true),
+            "abcdefgh"
         );
     }
 }

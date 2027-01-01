@@ -65,8 +65,16 @@ impl TermWindow {
                 let dims = pane.get_dimensions();
                 let top = myself.get_viewport(pane_id).unwrap_or(dims.physical_top);
                 let (_, rows) = pane.get_lines(top..top + dims.viewport_rows as StableRowIndex);
-                if let Some(text) = copied_in_reading_order(&text, &rows) {
-                    log::debug!("put text copied by the program into reading order");
+                let fixed = copied_in_reading_order(&text, &rows);
+                log::info!(
+                    "right-to-left text copied by the program in pane {pane_id}: {}",
+                    if fixed.is_some() {
+                        "put into reading order"
+                    } else {
+                        "not on screen in visual order, left alone"
+                    }
+                );
+                if let Some(text) = fixed {
                     myself.copy_to_clipboard(ClipboardCopyDestination::Clipboard, text);
                 }
             })));

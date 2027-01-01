@@ -155,7 +155,7 @@ fn number_before(text: &[char], end: usize) -> Option<Range<usize>> {
 /// `rows` is what the screen shows. `None` if the text is not laid out the way
 /// it looks there: it is then in reading order already, or from elsewhere.
 pub(super) fn copied_in_reading_order(text: &str, rows: &[Line]) -> Option<String> {
-    let rows: Vec<Row> = rows.iter().map(Row::new).collect();
+    let rows: Vec<Vec<char>> = rows.iter().map(|row| Cells::new(row).bases).collect();
     let mut on_screen = false;
     let lines: Vec<String> = text
         .split('\n')
@@ -163,108 +163,126 @@ pub(super) fn copied_in_reading_order(text: &str, rows: &[Line]) -> Option<Strin
             if !line.chars().any(is_rtl) {
                 return line.to_string();
             }
-            if let Some(read) = read_from_screen(line, &rows) {
+            let cells = Cells::new(&Line::from_text(line, &CellAttributes::default(), 0, None));
+            if let Some(read) = read_from_screen(&cells, &rows) {
                 on_screen |= read != line;
                 return read;
             }
             // Scrolled away. Right only if the rest is found on screen.
-            let row = Row::new(&Line::from_text(line, &CellAttributes::default(), 0, None));
-            row.read(0..row.text.len())
+            read_cells(&cells.bases, 0..cells.bases.len(), &cells.text)
         })
         .collect();
     on_screen.then(|| lines.join("\n"))
 }
 
-/// Finds `line` in the rows. The program joins the rows of a paragraph that it
-/// wrapped, and each of them was laid out on its own.
-fn read_from_screen(line: &str, rows: &[Row]) -> Option<String> {
-    let body = line.trim();
-    let indent = &line[..line.len() - line.trim_start().len()];
+/// Text split into cells. Only the base character of each is compared with the
+/// screen: Claude Code copies vowel points that it does not display.
+struct Cells {
+    text: Vec<String>,
+    bases: Vec<char>,
+}
+
+impl Cells {
+    fn new(line: &Line) -> Self {
+        let text: Vec<String> = line
+            .visible_cells()
+            .map(|cell| cell.str().to_string())
+            .collect();
+        let bases = text
+            .iter()
+            .map(|cell| cell.chars().next().unwrap_or(' '))
+            .collect();
+        Self { text, bases }
+    }
+}
+
+/// `cells` stand in `part` of `row`; returns them in the reading order that the
+/// whole row has.
+fn read_cells(row: &[char], part: Range<usize>, cells: &[String]) -> String {
+    reading_order(row)
+        .into_iter()
+        .filter(|i| part.contains(i))
+        .map(|i| cells[i - part.start].as_str())
+        .collect()
+}
+
+/// The range of `text` without the blanks around it.
+fn trimmed(text: &[char]) -> Range<usize> {
+    let Some(start) = text.iter().position(|c| !c.is_whitespace()) else {
+        return 0..0;
+    };
+    let last = text.iter().rposition(|c| !c.is_whitespace());
+    start..last.map_or(start, |last| last + 1)
+}
+
+/// Finds a copied line in the rows. The program joins the rows of a paragraph
+/// that it wrapped, and each of them was laid out on its own.
+fn read_from_screen(line: &Cells, rows: &[Vec<char>]) -> Option<String> {
+    let body = trimmed(&line.bases);
+    let indent = line.text[..body.start].concat();
+    let bases = &line.bases[body.clone()];
+    let text = &line.text[body];
     for (idx, row) in rows.iter().enumerate() {
-        if let Some(at) = row.text.find(body) {
-            return Some(format!("{indent}{}", row.read(at..at + body.len())));
+        if let Some(at) = row.windows(bases.len()).position(|part| part == bases) {
+            let read = read_cells(row, at..at + bases.len(), text);
+            return Some(format!("{indent}{read}"));
         }
-        if let Some(read) = read_wrapped(body, row, &rows[idx + 1..]) {
+        if let Some(read) = read_wrapped(bases, text, row, &rows[idx + 1..]) {
             return Some(format!("{indent}{read}"));
         }
     }
     None
 }
 
-fn read_wrapped(body: &str, first: &Row, following: &[Row]) -> Option<String> {
-    let shown = first.text.trim_end();
-    let at = shown
-        .char_indices()
-        .map(|(at, _)| at)
-        .find(|&at| body.starts_with(&shown[at..]))?;
-    let mut read = first.read(at..shown.len()).trim().to_string();
-    let mut was_rtl = shown[at..].chars().any(is_rtl);
-    let mut rest = &body[shown.len() - at..];
+fn read_wrapped(
+    bases: &[char],
+    text: &[String],
+    first: &[char],
+    following: &[Vec<char>],
+) -> Option<String> {
+    let end = trimmed(first).end;
+    let at = (0..end).find(|&at| bases.starts_with(&first[at..end]))?;
+    let mut pos = end - at;
+    let mut read = read_cells(first, at..end, &text[..pos]).trim().to_string();
+    let mut was_rtl = bases[..pos].iter().any(|&c| is_rtl(c));
 
     for row in following {
-        let next = rest.trim_start();
-        let gap = &rest[..rest.len() - next.len()];
-        let shown = row.text.trim();
-        if shown.is_empty() {
+        let gap = trimmed(&bases[pos..]).start;
+        let rest = &bases[pos + gap..];
+        let shown = trimmed(row);
+        let len = shown.len().min(rest.len());
+        if len == 0 || rest[..len] != row[shown.start..shown.start + len] {
             return None;
         }
-        let start = row.text.len() - row.text.trim_start().len();
-        let len = if next.starts_with(shown) {
-            shown.len()
-        } else if shown.starts_with(next) {
-            next.len()
-        } else {
-            return None;
-        };
-        let is_rtl = next[..len].chars().any(is_rtl);
-        // The space at the break is at the other end of a right-to-left row.
-        read.push_str(if gap.is_empty() && (was_rtl || is_rtl) {
-            " "
-        } else {
-            gap
-        });
-        read.push_str(row.read(start..start + len).trim());
-        was_rtl = is_rtl;
-        rest = &next[len..];
-        if rest.is_empty() {
+        let rtl = rest[..len].iter().any(|&c| is_rtl(c));
+        if gap > 0 {
+            read.push_str(&text[pos..pos + gap].concat());
+        } else if was_rtl || rtl {
+            // The space at the break is at the other end of a right-to-left row.
+            read.push(' ');
+        }
+        pos += gap;
+        let part = shown.start..shown.start + len;
+        read.push_str(read_cells(row, part, &text[pos..pos + len]).trim());
+        pos += len;
+        was_rtl = rtl;
+        if pos == bases.len() {
             return Some(read);
         }
     }
     None
 }
 
-/// A row of the screen: its text and where each cell starts in it.
-struct Row {
-    text: String,
-    starts: Vec<usize>,
-}
-
-impl Row {
-    fn new(line: &Line) -> Self {
-        let mut text = String::new();
-        let mut starts = vec![];
-        for cell in line.visible_cells() {
-            starts.push(text.len());
-            text.push_str(cell.str());
-        }
-        Self { text, starts }
+/// Whether the text of `row` really goes on in the next one. ConPTY marks every
+/// row that was once filled to the last column, also when it is a background or
+/// a frame, and keeps the mark after the end of the row is erased.
+pub(super) fn continues_on_next_row(row: &Line, cols: usize) -> bool {
+    if !row.last_cell_was_wrapped() || row.len() < cols {
+        return false;
     }
-
-    /// The cells of `part` in the reading order of the whole row.
-    fn read(&self, part: Range<usize>) -> String {
-        let cell = |i: usize| {
-            let end = self.starts.get(i + 1).copied().unwrap_or(self.text.len());
-            &self.text[self.starts[i]..end]
-        };
-        let first_chars: Vec<char> = (0..self.starts.len())
-            .map(|i| cell(i).chars().next().unwrap_or(' '))
-            .collect();
-        reading_order(&first_chars)
-            .into_iter()
-            .filter(|&i| part.contains(&self.starts[i]))
-            .map(cell)
-            .collect()
-    }
+    let bases = Cells::new(row).bases;
+    let blanks = bases.iter().rev().take_while(|c| c.is_whitespace()).count();
+    blanks <= 1 && bases.last().is_some_and(|&c| !is_bar(c))
 }
 
 /// How well punctuation sits: it follows a word, and a quote bar comes first.
@@ -444,5 +462,37 @@ mod tests {
             copied_in_reading_order("םולש\nרבח", &rows).as_deref(),
             Some("שלום\nחבר")
         );
+    }
+
+    /// As reported: the clipboard has vowel points, the screen does not.
+    #[test]
+    fn vowel_points_that_are_not_displayed_do_not_matter() {
+        let rows = screen(&["  .הננרב וינפל ואב ,החמשב ׳ה תא ודבע ▎"]);
+        let text = "עִבְדוּ אֶת ה׳ בְּשִׂמְחָה, בֹּאוּ לְפָנָיו בִּרְנָנָה";
+        let cells = Cells::new(&screen(&[text])[0]);
+        let copied: String = cells.text.iter().rev().map(String::as_str).collect();
+        assert_eq!(
+            copied_in_reading_order(&copied, &rows).as_deref(),
+            Some(text)
+        );
+        assert_eq!(
+            copied_in_reading_order(&format!(".{copied} ▎"), &rows),
+            Some(format!("▎ {text}."))
+        );
+    }
+
+    #[test]
+    fn wrap_marks_count_only_on_rows_full_of_text() {
+        let row = |text: &str| {
+            let mut line = screen(&[text]).remove(0);
+            line.set_last_cell_was_wrapped(true, 2);
+            line
+        };
+        assert!(continues_on_next_row(&row("abcdef"), 6));
+        assert!(continues_on_next_row(&row("abcde "), 6));
+        assert!(!continues_on_next_row(&row("abc"), 6));
+        assert!(!continues_on_next_row(&row("abc   "), 6));
+        assert!(!continues_on_next_row(&row("──────"), 6));
+        assert!(!continues_on_next_row(&screen(&["abcdef"])[0], 6));
     }
 }
