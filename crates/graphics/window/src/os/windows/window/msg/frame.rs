@@ -317,6 +317,8 @@ pub(super) unsafe fn wm_ncdestroy(
     _wparam: WPARAM,
     _lparam: LPARAM,
 ) -> Option<LRESULT> {
+    // SAFETY: `hwnd` is still valid while it handles this message.
+    RemoveClipboardFormatListener(hwnd);
     let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as LPVOID;
     if !raw.is_null() {
         let inner = take_rc_from_pointer(raw);

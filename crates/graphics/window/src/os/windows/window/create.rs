@@ -126,6 +126,12 @@ impl Window {
             bail!("CreateWindowExW: {}", err);
         }
 
+        // SAFETY: `hwnd` is the live window created above; `wm_ncdestroy`
+        // removes the listener.
+        if unsafe { AddClipboardFormatListener(hwnd) } == 0 {
+            log::warn!("AddClipboardFormatListener: {}", IoError::last_os_error());
+        }
+
         // We have to re-apply the styles otherwise they don't
         // completely stick
         schedule_apply_decoration(hwnd, decorations);

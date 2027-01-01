@@ -12,6 +12,41 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
+### v0.0.54-alpha — 2027-01-01
+
+#### Fixed
+
+* Hebrew with vowel points copied by Claude Code itself was still backwards:
+  it copies the points but does not display them, so the text was not
+  recognized on the screen. The points no longer matter for the comparison.
+* Text selected with OnlyTerm in Claude Code could be copied as one long line
+  padded with spaces, with punctuation at the wrong end of Hebrew lines. Rows
+  that ConPTY marks as wrapped only because they were once filled to the last
+  column are now separate lines.
+* Copying and pasting wait up to 100 ms if another program has the clipboard
+  open, instead of failing silently.
+
+### v0.0.53-alpha — 2027-01-01
+
+#### Fixed
+
+* Hebrew and other right-to-left text was still backwards when Claude Code
+  copied it itself: in its full-screen mode it has its own selection and fills
+  the clipboard without OnlyTerm. If the copied text is on the screen of the
+  pane that was just used, OnlyTerm now corrects the clipboard. Only panes
+  running a program from `disable_bidi_for_processes_named` are affected.
+* A number with an ending next to a right-to-left word ("1-я") is copied in its
+  place. A plain number may still change places with the word, because both
+  orders look the same on screen.
+
+### v0.0.52-alpha — 2027-01-01
+
+#### Fixed
+
+* Hebrew and other right-to-left text selected with OnlyTerm in Claude Code was
+  copied backwards. Claude Code stores such text the way it looks on screen;
+  copying now puts it back into reading order, also inside ordinary text.
+
 ### v0.0.51-alpha — 2026-12-31
 
 #### Fixed

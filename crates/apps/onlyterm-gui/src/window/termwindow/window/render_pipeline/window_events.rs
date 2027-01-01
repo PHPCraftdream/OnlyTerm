@@ -76,6 +76,10 @@ impl TermWindow {
                 self.mouse_event_impl(event, window);
                 Ok(true)
             }
+            WindowEvent::ClipboardChanged => {
+                self.clipboard_changed(window);
+                Ok(true)
+            }
             WindowEvent::MouseLeave => {
                 self.mouse_leave_impl(window);
                 Ok(true)
@@ -218,6 +222,7 @@ fn describe_event(event: &WindowEvent) -> String {
         | WindowEvent::FocusChanged(_)
         | WindowEvent::MouseEvent(_)
         | WindowEvent::MouseLeave
+        | WindowEvent::ClipboardChanged
         | WindowEvent::AppearanceChanged(_)
         | WindowEvent::AdviseModifiersLedStatus(..) => format!("{event:?}"),
         WindowEvent::AdviseDeadKeyStatus(_) => "AdviseDeadKeyStatus".to_string(),

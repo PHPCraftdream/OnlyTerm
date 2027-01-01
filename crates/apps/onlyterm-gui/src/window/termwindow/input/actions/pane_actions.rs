@@ -425,7 +425,8 @@ impl TermWindow {
             Pattern::CaseInSensitiveString(s) => MuxPattern::CaseInSensitiveString(s),
             Pattern::Regex(s) => MuxPattern::Regex(s),
             Pattern::CurrentSelectionOrEmptyString => {
-                let text = self.selection_text(pane);
+                // The search runs over the cells, so it needs their order.
+                let text = self.displayed_selection_text(pane);
                 let first_line = text
                     .lines()
                     .next()

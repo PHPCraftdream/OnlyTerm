@@ -94,6 +94,8 @@ pub mod spawn;
 #[cfg(windows)]
 #[path = "ui/tab_process_menu.rs"]
 pub mod tab_process_menu;
+#[path = "panes/visual_order.rs"]
+mod visual_order;
 #[path = "window/window_handler.rs"]
 mod window_handler;
 use prevcursor::PrevCursorPos;
@@ -478,6 +480,9 @@ pub struct TermWindow {
 
     /// Keeps track of double and triple clicks
     last_mouse_click: Option<LastMouseClick>,
+
+    /// The pane that last got a key press or a mouse button release, and when
+    last_pane_input: Option<(PaneId, Instant)>,
 
     /// The URL over which we are currently hovering
     current_highlight: Option<Arc<Hyperlink>>,

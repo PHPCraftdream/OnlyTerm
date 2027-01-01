@@ -510,6 +510,9 @@ impl super::super::TermWindow {
             && !(self.config.swallow_mouse_click_on_pane_focus && is_click_to_focus_pane)
         {
             pane.mouse_event(mouse_event).ok();
+            if matches!(event.kind, WMEK::Release(_)) {
+                self.note_pane_input(pane.pane_id());
+            }
         }
 
         match event.kind {

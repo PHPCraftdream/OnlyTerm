@@ -314,6 +314,9 @@ impl super::TermWindow {
                     };
 
                     if did_encode {
+                        if is_down {
+                            self.note_pane_input(pane.pane_id());
+                        }
                         if is_down
                             && !keycode.is_modifier()
                             && self.pane_state(pane.pane_id()).overlay.is_none()
@@ -786,6 +789,9 @@ impl super::TermWindow {
                 };
 
                 if res.is_ok() {
+                    if window_key.key_is_down {
+                        self.note_pane_input(pane.pane_id());
+                    }
                     if window_key.key_is_down
                         && !key.is_modifier()
                         && self.pane_state(pane.pane_id()).overlay.is_none()

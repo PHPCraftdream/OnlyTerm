@@ -886,7 +886,7 @@ fn update_next_frame_time(storage: &mut Option<Instant>, next_due: Option<Instan
 /// covering that decision (see `LineQuadCacheKey::bidi_process_override`),
 /// since the same line content can need different treatment as the
 /// foreground process changes.
-fn bidi_disabled_by_foreground_process(
+pub(super) fn bidi_disabled_by_foreground_process(
     pane: Option<&Arc<dyn Pane>>,
     config: &ConfigHandle,
 ) -> bool {
