@@ -12,6 +12,16 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
+### Unreleased
+
+#### Fixed
+
+* Hebrew and other right-to-left text copied from Claude Code came out
+  backwards. Claude Code stores such text the way it looks on screen; copying
+  now puts it back into reading order. A number next to a right-to-left word
+  inside a left-to-right sentence may still change places with it, because both
+  orders look the same on screen.
+
 ### v0.0.51-alpha — 2026-12-31
 
 #### Fixed

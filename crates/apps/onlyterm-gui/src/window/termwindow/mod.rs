@@ -94,6 +94,8 @@ pub mod spawn;
 #[cfg(windows)]
 #[path = "ui/tab_process_menu.rs"]
 pub mod tab_process_menu;
+#[path = "panes/visual_order.rs"]
+mod visual_order;
 #[path = "window/window_handler.rs"]
 mod window_handler;
 use prevcursor::PrevCursorPos;
