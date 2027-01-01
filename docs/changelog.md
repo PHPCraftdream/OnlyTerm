@@ -12,19 +12,26 @@ changelog
 
 Releases are named using the date, time and git commit hash.
 
+### v0.0.53-alpha — 2027-01-01
+
+#### Fixed
+
+* Hebrew and other right-to-left text was still backwards when Claude Code
+  copied it itself: in its full-screen mode it has its own selection and fills
+  the clipboard without OnlyTerm. If the copied text is on the screen of the
+  pane that was just used, OnlyTerm now corrects the clipboard. Only panes
+  running a program from `disable_bidi_for_processes_named` are affected.
+* A number with an ending next to a right-to-left word ("1-я") is copied in its
+  place. A plain number may still change places with the word, because both
+  orders look the same on screen.
+
 ### v0.0.52-alpha — 2027-01-01
 
 #### Fixed
 
-* Hebrew and other right-to-left text copied from Claude Code came out
-  backwards. Claude Code stores such text the way it looks on screen; copying
-  now puts it back into reading order, also inside ordinary text. This covers
-  OnlyTerm's own selection and the one Claude Code has in its full-screen mode,
-  where it fills the clipboard itself: if that text is on the screen of the pane
-  that was just used, OnlyTerm corrects the clipboard. Only panes running a
-  program from `disable_bidi_for_processes_named` are affected. A plain number
-  next to a right-to-left word may still change places with it, because both
-  orders look the same on screen.
+* Hebrew and other right-to-left text selected with OnlyTerm in Claude Code was
+  copied backwards. Claude Code stores such text the way it looks on screen;
+  copying now puts it back into reading order, also inside ordinary text.
 
 ### v0.0.51-alpha — 2026-12-31
 
